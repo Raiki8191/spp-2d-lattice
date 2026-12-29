@@ -1,0 +1,48 @@
+"""Only an observer and single-instance lock until the edge40 exit and artifact proof."""
+import ctypes,json,msvcrt,os,sys,threading,time,traceback
+from pathlib import Path
+from gate41 import K,stamp,process_born,resources,atomic,verify_seal,verify_release,witness,O,ensure,read
+START=stamp()
+BORN=process_born(ctypes.c_void_p(-1))
+LOCK=threading.Lock()
+def note(stage,**data):
+    row=dict(time=stamp(),pid=os.getpid(),born=BORN,script=str(Path(__file__).resolve()),started=START,
+             stage=stage,**resources())
+    row.update(data)
+    row.setdefault('total',13000)
+    row.setdefault('production',stage not in {'waiting_edge40','verifying','blocked','complete'})
+    with LOCK:
+        atomic('state.json',row,True)
+        with (O/'events.jsonl').open('a',encoding='utf8') as f:
+            print(json.dumps(row,ensure_ascii=False,allow_nan=False),file=f)
+def main():
+    ensure(not sys.flags.optimize and sys.argv[1:]==['--wait'] and Path.cwd()==O,'use Start41.ps1')
+    with (O/'wait41.lock').open('a+b') as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        ensure(not (O/'complete.json').exists(),'already complete')
+        try:
+            ensure(K.SetPriorityClass(ctypes.c_void_p(-1),64),'IDLE priority')
+            verify_seal()
+            receipt=witness(note)
+            note('verifying',completed=0,remaining=13000,production=False)
+            verify_seal()
+            proof=verify_release(receipt)
+            if (O/'proof41.json').exists():
+                previous=read(O/'proof41.json')
+                ensure(all(previous[k]==v for k,v in proof.items() if k!='time'),'changed upstream evidence')
+            else:atomic('proof41.json',proof)
+            for key in ('OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','OMP_NUM_THREADS','NUMEXPR_NUM_THREADS','BLIS_NUM_THREADS'):
+                os.environ[key]='1'
+            for k,sub in [('MPLCONFIGDIR','mpl-cache'),('TEMP','tmp41'),('TMP','tmp41')]:
+                (O/sub).mkdir(exist_ok=True)
+                os.environ[k]=str(O/sub)
+            from run41 import run
+            run(note)
+        except BaseException:
+            why=traceback.format_exc()
+            print(why,file=sys.stderr,flush=True)
+            done=len(list((O/'production').glob('*.json.gz')))
+            note('blocked',exit=1,error=why,completed=done,remaining=13000-done,action='Inspect error, retained checkpoints and exit evidence before recovery.')
+            raise
+if __name__=='__main__':main()

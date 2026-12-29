@@ -1,0 +1,229 @@
+"""Production pipeline. Only wait41.main calls run after a verified edge40 exit."""
+import concurrent.futures as cf
+import csv, gzip, json, math, os, statistics, sys, threading, time, zipfile
+from collections import Counter, deque
+from inventory41 import O, US, read, sha, rows, ensure, validate_plan, check_source, table, put
+from gate41 import K, stamp, atomic, rename, resources, verify_seal
+import ctypes
+import engine41 as engine
+from reuse41 import project
+RAW=O/'production'
+N_RUN=13000
+CAP=6
+def ticks():
+    values=[ctypes.c_ulonglong() for _ in range(3)]
+    ensure(K.GetSystemTimes(*(ctypes.byref(a) for a in values)),'CPU counters')
+    return values[0].value,values[1].value+values[2].value
+def load(seconds=.6):
+    a,b=ticks();time.sleep(seconds);c,d=ticks()
+    return round(100*(1-(c-a)/max(1,d-b)),2)
+def room(m,cpu,more=1):
+    return m['diskGB']>=15 and m['freeMB']>3800+800*more and m['commitMB']>2200+800*more and cpu<88
+def wait_room(note,stage,done,wide=1):
+    while True:
+        m=resources();cpu=load()
+        if room(m,cpu,wide):return
+        note('resource_wait',nextPhase=stage,completed=done,remaining=N_RUN-done,cpu=cpu)
+        time.sleep(25)
+def settled(file,x,j,old):
+    with gzip.open(file,'rt',encoding='utf8') as f:d=json.load(f)
+    ensure(d['origin']=='production' and d['method']==x['method'] and d['source_hash']==x['hash'],file)
+    engine.validate(d,x,j,old)
+    return d
+def save(d,x,j,old):
+    f=RAW/(old['run']+'.json.gz')
+    ensure(not f.exists(),('already saved',f))
+    t=f.with_suffix('.'+str(time.time_ns())+'.part')
+    with t.open('xb') as s:
+        s.write(gzip.compress(json.dumps(d,allow_nan=False,separators=(',',':')).encode(),compresslevel=3,mtime=0))
+        s.flush();os.fsync(s.fileno())
+    ensure(settled(t,x,j,old)==d,t)
+    rename(t,f)
+def record_path(key):
+    return RAW/(key+'.json.gz')
+def validate_results(results,fixture=False):
+    info=read(results/'analysis.json')
+    ensure(info['L']==512 and info['sites']==15 and info['summary_rows']==195 and info['fixture']==fixture,info)
+    n=info['per_q']
+    ensure(info['total']==13*n and (fixture or (n==1000 and info['bootstrap']>=2000)),info)
+    tab=rows(results/'summary.csv')
+    wanted={(u,s) for u in US for s in engine.SITES}
+    ensure(len(tab)==195 and {(int(t['u']),t['site']) for t in tab}==wanted,'missing site')
+    for x in tab:
+        m=int(x['n'])
+        ensure(m+int(x['missing'])==n and (m==n or x['site'].startswith('P')),x)
+        if m:
+            ensure(math.isfinite(float(x['ell'])) and float(x['ell'])>=1,x)
+            if int(x['units'])>=2 or int(x['fixed']):
+                ensure(float(x['ellLo'])-1e-8<=float(x['ell'])<=float(x['ellHi'])+1e-8,x)
+        else:ensure(not x['ell'],x)
+    with gzip.open(results/'histories.csv.gz','rt',encoding='utf-8-sig',newline='') as f:
+        counts=Counter(r['run'] for r in csv.DictReader(f))
+    ensure(len(counts)==n*13 and set(counts.values())=={15},'history table')
+    ensure(len(rows(results/'numeric.csv'))==78 and len(rows(results/'adjacent_q.csv'))==180 and
+           len(rows(results/'P50.csv'))==130 and len(rows(results/'sensitivity.csv'))==1287,'supplementary tables')
+    ensure((results/'REPORT.md').stat().st_size>500,'report')
+    images=[results/k for k in info['images']]
+    ensure(len(images)==7 and set(images)==set((results/'figures').glob('*.png')),'image inventory')
+    from PIL import Image
+    for path in images:
+        with Image.open(path) as im:
+            ensure(min(im.info['dpi'])>=320 and im.width>1600,path)
+            im.verify()
+    return images
+def bundle(target,files):
+    """Publish a new archive only after every member can be read and verified."""
+    keys={k:sha(p) for k,p in files}
+    ensure(len(keys)==len(files)>0,target)
+    dest=target if target.exists() else target.with_name(target.name+f'.{time.time_ns()}.part')
+    if dest!=target:
+        with zipfile.ZipFile(dest,'x',allowZip64=True) as z:
+            for k,p in files:
+                z.write(p,k,compress_type=zipfile.ZIP_STORED if p.suffix in ('.gz','.png') else zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(dest) as z:
+        ensure(len(z.infolist())==len(keys) and set(z.namelist())==set(keys),dest)
+        for k,digest in keys.items():
+            with z.open(k) as stream:
+                import hashlib
+                ensure(hashlib.file_digest(stream,'sha256').hexdigest()==digest,k)
+    if dest!=target:rename(dest,target)
+    return dict(count=len(files),sha256=sha(target),crc=True)
+def replay_group(x,cancel):
+    src=check_source(x)
+    missing=[j for j,a in enumerate(src) if not record_path(a['run']).exists()]
+    if not missing:return
+    p=engine.launch()
+    try:
+        for j in missing:
+            m=resources()
+            if cancel.is_set() or m['commitMB']<1500 or m['diskGB']<11 or m['freeMB']<2400:return
+            a=src[j]
+            d=engine.measure(p,x,j,a)
+            d.update(method='replay',origin='production',source_hash=x['hash'],pid=p.pid,
+                     worker_log=str(p.log.relative_to(O)),finished=stamp())
+            save(d,x,j,a)
+    except BaseException:
+        cancel.set()
+        raise
+    finally:engine.close(p)
+def measure(plan,note):
+    RAW.mkdir(exist_ok=True)
+    scheduled={x['id']+'_'+str(j) for x in plan for j in range(10)}
+    ensure(len(scheduled)==N_RUN and {p.name[:-8] for p in RAW.glob('*.json.gz')}<=scheduled,'unknown stored history')
+    known=set()
+    controls=read(O/'controls38.json')
+    queue=deque()
+    for x in plan:
+        primary=x['method']=='replay'
+        missing=0
+        if primary and not any(record_path(x['id']+'_'+str(j)).exists() for j in range(10)):
+            queue.append(x);continue
+        for j,a in enumerate(check_source(x)):
+            k=a['run'];file=record_path(k)
+            if not primary:
+                d=project(x,j,a)
+                if x['method']=='edge38':ensure(controls.pop(k)==d['measurement_hash'],k)
+                if file.exists():ensure(settled(file,x,j,a)==d,k)
+                else:save(d,x,j,a)
+            elif file.exists():settled(file,x,j,a)
+            else:
+                missing+=1
+                continue
+            known.add(k)
+        if missing:queue.append(x)
+        if not primary and len(known)%100==0:note('reuse',completed=len(known),remaining=N_RUN-len(known))
+    ensure(not controls,'incomplete edge38 controls')
+    ensure(len(known)>=1300,'controls missing')
+    note('controls_checked',reused=1300,completed=len(known),remaining=N_RUN-len(known))
+    active={};recent=deque(maxlen=120);cancel=threading.Event()
+    def scan(x):
+        for j in range(10):
+            key=x['id']+'_'+str(j)
+            p=record_path(key)
+            if key not in known and p.exists():
+                with gzip.open(p,'rt',encoding='utf8') as f:r=json.load(f)
+                ensure(r['run']==key and r['method']=='replay' and r['origin']=='production',key)
+                known.add(key);recent.append(r['seconds'])
+    with cf.ThreadPoolExecutor(CAP) as pool:
+        try:
+            while queue or active:
+                for fut,x in list(active.items()):
+                    scan(x)
+                    if fut.done():
+                        fut.result();scan(x)
+                        del active[fut]
+                        if any(x['id']+'_'+str(j) not in known for j in range(10)):queue.appendleft(x)
+                cpu=load()
+                if queue and len(active)<CAP and room(resources(),cpu) and not cancel.is_set():
+                    x=queue.popleft()
+                    active[pool.submit(replay_group,x,cancel)]=x
+                done=len(known);left=N_RUN-done
+                eta=stamp(time.time()+left*statistics.mean(recent)/len(active)) if recent and active else None
+                note('measuring' if active else 'resource_wait' if left else 'measured',
+                     L=512,completed=done,remaining=left,percent=done/130,reused=1300,
+                     replayed=done-1300,active=[x['id'] for x in active.values()],workers=len(active),
+                     cpu=cpu,meanSeconds=statistics.mean(recent) if recent else None,eta=eta)
+                if active:cf.wait(active,timeout=4 if len(active)<CAP and queue else 18,return_when=cf.FIRST_COMPLETED)
+                elif left:time.sleep(22)
+        except BaseException:
+            cancel.set()
+            raise
+    ensure(known==scheduled,'measurement incomplete')
+def verified_iter(plan,manifest):
+    ids=set()
+    for x in plan:
+        for j,a in enumerate(check_source(x)):
+            key=a['run'];f=record_path(key)
+            d=settled(f,x,j,a)
+            ensure(key not in ids,key);ids.add(key)
+            if d['method']=='replay':
+                log=O/d['worker_log']
+                ensure(log.resolve().is_relative_to(O/'logs/java'),log)
+                start=read(log.with_suffix('.json'));end=read(log.with_suffix('.exit.json'))
+                ensure(start['pid']==end['pid']==d['pid'] and start['L']==512 and end['exit']==0,log)
+            manifest.append(dict(run=key,L=512,u=d['u'],method=d['method'],graph_seed=x['seed'],
+                source_hash=d['source_hash'],sha256=sha(f),edge=d['best'],initial=d['loc']['init'],jump=d['loc']['jump']))
+            yield d
+    ensure(len(ids)==13000 and Counter(r['method'] for r in manifest)==dict(edge38=1000,edge40=300,replay=11700),'lineage')
+def run(note):
+    verify_seal()
+    ensure(read(O/'proof41.json')['seal']==sha(O/'seal41.json') and read(O/'exit40.json')['exit']==0,'missing release')
+    plan=rows(O/'plan.csv');validate_plan(plan)
+    wait_room(note,'measurement',0)
+    measure(plan,note)
+    ensure(len(list(RAW.glob('*.json.gz')))==N_RUN,'wrong production count')
+    done=dict(total=N_RUN,remaining=0,completed=N_RUN)
+    measured=dict(**done,reused=1300,additional=11700,independent_new=0)
+    if (O/'measured.json').exists():
+        prior=read(O/'measured.json')
+        ensure(all(prior[k]==v for k,v in measured.items()),'measurement evidence mismatch')
+    else:atomic('measured.json',dict(**measured,time=stamp()))
+    wait_room(note,'analysis',N_RUN,2)
+    note('analysis',**done)
+    final=O/'results'
+    if not final.exists():
+        from analysis41 import analyse
+        staging=O/('work-'+str(time.time_ns()))
+        manifest=[]
+        analyse(verified_iter(plan,manifest),staging)
+        put(staging/'raw_manifest.csv',table(manifest))
+        validate_results(staging)
+        rename(staging,final)
+    else:
+        manifest=[]
+        for _ in verified_iter(plan,manifest):pass
+        ensure((final/'raw_manifest.csv').read_bytes()==table(manifest),'existing analysis changed')
+    images=validate_results(final)
+    verify_seal()
+    note('publishing',**done)
+    archives={}
+    archives['Figures41.zip']=bundle(O/'Figures41.zip',[(p.name,p) for p in images])
+    files=[(p.relative_to(O).as_posix(),p) for p in final.rglob('*') if p.is_file()]
+    files.extend((k.replace('\\','/'),O/k) for k in sorted(read(O/'seal41.json')))
+    files.extend((k,O/k) for k in ['exit40.json','proof41.json','seal41.json','measured.json'])
+    archives['Analysis41.zip']=bundle(O/'Analysis41.zip',files)
+    verified=dict(time=stamp(),validated=True,**done,archives=archives,figures=len(images),bootstrap=2000,
+                  independent_new=0,reused=1300,replay=11700,exit=0)
+    atomic('verified41.json',verified,True)
+    atomic('complete.json',verified)
+    note('complete',percent=100,**done,exit=0,archives=archives)

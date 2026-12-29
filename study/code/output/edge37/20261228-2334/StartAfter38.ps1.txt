@@ -1,0 +1,15 @@
+$ErrorActionPreference = "Stop"
+$root = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..\..").Path
+$w = Join-Path $PSScriptRoot "after38"
+if (Test-Path -LiteralPath "$w\verified.json") { throw "Already verified." }
+if (Test-Path -LiteralPath "$PSScriptRoot\stop") { throw "Stop marker present. Review before resuming." }
+$existing = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='java.exe'" | Where-Object { $_.CommandLine -match 'edge37.*(after37|manager|statistics37|finish|publish37|wait37)\.py|spp\.Worker37|edge37.*Opt37' })
+if ($existing.Count) { throw "Active edge37 process. No duplicate started." }
+if (Test-Path -LiteralPath "$w\state.json") {
+  $s = Get-Content -LiteralPath "$w\state.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+  if ($s.stage -eq 'blocked') { throw "Inspect the recorded failure first." }
+}
+$stamp = [DateTime]::Now.Ticks
+$python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$p = Start-Process -FilePath $python -ArgumentList '-B','-u','-X','utf8',('"' + $PSScriptRoot + '\after37.py"'),'--wait' -WorkingDirectory $root -RedirectStandardOutput "$w\$stamp.out" -RedirectStandardError "$w\$stamp.err" -WindowStyle Hidden -PassThru
+$p | Select-Object Id,ProcessName,StartTime

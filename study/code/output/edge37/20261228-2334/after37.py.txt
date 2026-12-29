@@ -1,0 +1,264 @@
+"""One Windows-local waiter. Never expose a legacy production marker while edge38 is active."""
+from pre37 import *
+import manager as m
+import verify38
+sys.path.insert(0,str(Z))
+import wait37
+LOG=W/'logs'
+import threading
+logging_lock=threading.Lock()
+def log(**kw):
+ record=dict(time=stamp(),pid=os.getpid(),**kw)
+ with logging_lock,(W/'events.jsonl').open('a',encoding='utf8') as f:print(json.dumps(record,ensure_ascii=False),file=f)
+ return record
+
+def state(stage,**kw):
+ atomic(W/'state.json',log(stage=stage,**mem(),**kw))
+
+def seal():
+ original()
+ for name,h in js(W/'seal.json').items():assert sha(Path(name))==h,name
+ assert js(W/'manifest.json')['checks_passed']
+ assert sha(W/'manifest.json')==js(W/'preflight.json')['manifest']
+ assert js(W/'tested.json')['result']['ok']
+ assert js(W/'windows-checks.json')['passed']
+ assert sha(B/'FROZEN.json')==js(W/'preflight.json')['frozen']
+
+def check38status(s):
+ assert s['stage'] in ('benchmark','measuring','waiting for resources','analysis resource wait','analyse38.py','fig38.py','release38.py','final38.py','complete'),s
+ if s['stage']=='complete':assert s['completed']==s['total']==5000
+ return s['stage']=='complete'
+
+def process_list():
+ command=r"""
+$ErrorActionPreference='Stop'
+$jobs=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='java.exe' OR Name='powershell.exe' OR Name='pwsh.exe'" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'spp\.Distance38|spp\.Worker37|edge37.*(after37|manager|statistics37|publish37|finish|wait37)\.py|edge37.*Opt37|edge38.*(run38|analyse38|fig38|release38|final38)\.py' } | ForEach-Object { [pscustomobject]@{pid=$_.ProcessId;edge38=[bool]($_.CommandLine -match 'spp\.Distance38|edge38.*(run38|analyse38|fig38|release38|final38)\.py');manager38=[bool]($_.CommandLine -match 'edge38[\\/]20261229-0226[\\/]run38\.py')} })
+ConvertTo-Json -InputObject $jobs -Compress
+"""
+ for i in range(4):
+  try:
+   a=sp.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',command],capture_output=True,timeout=60,check=True,creationflags=sp.CREATE_NO_WINDOW)
+   return json.loads(a.stdout)
+  except Exception:
+   traceback.print_exc()
+   if i==3:raise
+   time.sleep(4)
+def processes():
+ found=process_list()
+ assert not [r for r in found if not r['edge38'] and r['pid']!=os.getpid()],found
+ return [r for r in found if r['edge38']]
+
+def witness():
+ s=js(H/'status.json');done=check38status(s)
+ pid=s['pid'];receipt=W/'exit38.json'
+ jobs=processes()
+ if receipt.exists():
+  record=js(receipt)
+  assert done and record['pid']==pid and record['exit']==0 and not jobs
+  return
+ assert not (O/'status.json').exists(),'unexpected pre-existing production status'
+ if not jobs and done:
+  # Reconnection after the waiter itself was interrupted. Demand the actual manager's exit receipt.
+  assert js(H/'complete.json')['n']==5000 and js(H/'managerExit.json')['exit']==0
+  atomic(receipt,dict(pid=pid,exit=0,source='persisted managerExit.json',time=stamp()))
+  return
+ assert [r['pid'] for r in jobs if r['manager38']]==[pid],jobs
+ K.OpenProcess.restype=ctypes.c_void_p
+ handle=ctypes.c_void_p(K.OpenProcess(0x101000,False,pid))
+ assert handle.value,'cannot obtain synchronization and query handle for edge38'
+ try:
+  while True:
+   s=js(H/'status.json')
+   assert s['pid']==pid and not (O/'status.json').exists(),s
+   check38status(s)
+   state('waiting',edge38=s,observedManager=pid,completed=0,remaining=71930,production=False)
+   res=K.WaitForSingleObject(handle,30000)
+   if res==0:break
+   assert res==258,res
+  code=ctypes.c_ulong()
+  assert K.GetExitCodeProcess(handle,ctypes.byref(code))
+  record=dict(pid=pid,exit=code.value,source='GetExitCodeProcess',time=stamp())
+  log(stage='edge38 process ended',result=record)
+  assert code.value==0 and check38status(js(H/'status.json')),record
+  atomic(receipt,record)
+ finally:K.CloseHandle(handle)
+
+def release():
+ witness()
+ assert not processes(),'edge38 process still active'
+ seal()
+ state('verifying',step='prior campaigns')
+ previous()
+ evidence=verify38.verify(lambda s:state('verifying',step=s))
+ active=processes()
+ evidence['proof38']['active_workers']=len(active)
+ assert not active and js(W/'exit38.json')['exit']==0
+ a=js(W/'approved.json')
+ r=dict(edge31=a['edge31']['stage'],edge32=js(B/'status.json')['step'],edge36=js(V/'status.json')['stage'],
+        edge38=evidence['edge38'],proof38=evidence['proof38'],verified=a['edge31']['done'],
+        mismatches=sum(int(x['classFullB'])+int(x['classFullD']) for x in rows(A/'complete/conditions.csv')),
+        errors=len(a['edge31']['errors']),edge36_added=evidence['recovery36']['added'],
+        validated1024=js(B/'inputs.json')['counts']['validation']==1400,
+        frozen_unchanged=a['early']['frozen']==sha(B/'FROZEN.json'),
+        edge32_outputs_ok=bool(a['archives']),edge36_outputs_ok=evidence['recovery36']['total']==56770,
+        edge36_analysis_ok=js(V/'recovery01/verify.json')['exit']==0,
+        preflight_ok=js(W/'preflight.json')['workerExit']==0)
+ assert wait37.ready(r)
+ atomic(W/'proof.json',dict(report=r,evidence=evidence,exit38=js(W/'exit38.json')))
+ seal()
+
+def report(stage,**kw):
+ m.report(stage,**kw)
+ state(stage,**kw)
+
+class Tee:
+ def __init__(self,pipe,logfile):self.pipe=pipe;self.logfile=logfile
+ def readline(self):
+  line=self.pipe.readline()
+  print(line,end='',file=self.logfile,flush=True)
+  return line
+
+def launch():
+ token=str(time.time_ns())
+ with (LOG/(token+'.err')).open('xb') as err:
+  p=sp.Popen(java+['spp.Worker37'],stdin=sp.PIPE,stdout=sp.PIPE,stderr=err,text=True,
+             creationflags=sp.CREATE_NO_WINDOW|sp.BELOW_NORMAL_PRIORITY_CLASS)
+ p.stdout=Tee(p.stdout,(LOG/(token+'.out')).open('x'))
+ p.token=token
+ log(stage='worker started',child=p.pid,token=token)
+ return p
+def close(p):
+ try:
+  try:p.stdin.close()
+  except BrokenPipeError:pass
+  # Drain any remaining stdout if validation raised mid-block.
+  while p.stdout.readline():pass
+  code=p.wait(timeout=120)
+  log(stage='worker exited',child=p.pid,token=p.token,exit=code)
+  assert code==0,(p.pid,code)
+ finally:p.stdout.logfile.close()
+def work(x,signatures):
+ try:
+  duration=m.work(x,signatures)
+  log(stage='block',job=x['id'],worker=m.local.p.pid,token=m.local.p.token,seconds=duration,exit=0)
+  return duration
+ except Exception:
+  log(stage='block error',job=x['id'],exit=1,reason=traceback.format_exc())
+  raise
+
+def run_jobs(plan,sigs):
+ from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+ m.raw.mkdir(exist_ok=True)
+ units=collections.deque();done=0
+ expected={x['L']:float(x['seconds']) for x in rows(O/'timing.csv')}
+ rates=collections.defaultdict(list);active={};start=stamp();last=0
+ for x in plan:
+  data=m.checkpoint(x)
+  if data and float(x['q']):assert js(m.raw/(x['id']+'.json'))['graph']==sigs[x['id']]
+  if len(data)<10:units.append(x)
+  else:done+=10
+ try:
+  with ThreadPoolExecutor(6) as pool:
+   while active or units:
+    for fut in list(active):
+     if fut.done():rates[active.pop(fut)['L']].append(fut.result())
+    if time.time()-last>=10:
+     cpu=gate.current_cpu();last=time.time()
+     left=collections.Counter(x['L'] for x in [*units,*active.values()])
+     secs=sum(n*(sum(rates[l][-80:])/len(rates[l][-80:]) if rates[l] else expected[l]) for l,n in left.items())
+     done=71930-sum(left.values())*10+sum(len(m.checkpoint(x)) for x in active.values())
+     report('production',start=start,cpu=cpu,active=[x['id'] for x in active.values()],completed=done,remaining=71930-done,
+            percent=round(done*100/71930,3),eta=stamp(time.time()+secs/(len(active) or 6)),blocksBySize=left,
+            secondsPerBlock={l:sum(t[-80:])/len(t[-80:]) for l,t in rates.items() if t})
+    while units and len(active)<6 and m.ready(len(active),cpu,mem()) and not (O/'stop').exists():
+     x=units.popleft();active[pool.submit(work,x,sigs)]=x
+    if active:wait(active,timeout=4,return_when=FIRST_COMPLETED)
+    elif (O/'stop').exists():report('paused');return False
+    elif units:time.sleep(10)
+ finally:
+  errors=[]
+  for p in m.workers:
+   try:close(p)
+   except Exception:errors.append(traceback.format_exc())
+  m.workers.clear()
+  if errors:raise RuntimeError(errors)
+ # Reuse sealed manager's strict final assembly only when it cannot schedule another trial.
+ assert all(len(m.checkpoint(x))==10 for x in plan)
+ assert m.production(plan,sigs)
+ report('measured',completed=71930,remaining=0,total=119000)
+ return True
+
+def child(script,arg):
+ token=script+'-'+arg+'-'+str(time.time_ns())
+ with (LOG/(token+'.out')).open('xb') as out,(LOG/(token+'.err')).open('xb') as err:
+  p=sp.Popen([sys.executable,'-B','-u','-X','utf8',O/script,arg],stdout=out,stderr=err,
+             creationflags=sp.CREATE_NO_WINDOW|sp.BELOW_NORMAL_PRIORITY_CLASS)
+ p.token=token
+ log(stage='analysis child started',child=p.pid,token=token)
+ return p
+def ended(p):
+ code=p.wait()
+ log(stage='analysis child ended',child=p.pid,token=p.token,exit=code)
+ if code:raise RuntimeError((p.token,code,(LOG/(p.token+'.err')).read_text('utf8',errors='replace')[-3000:]))
+def analysis():
+ pending=[]
+ for u in qs:
+  mark=O/f'boot{u}/done.json'
+  if mark.exists():assert js(mark)==dict(q=u/10000,n=10000)
+  else:pending.append(u)
+ active={};start=time.time()
+ def chunks():return sum(len(list((O/f'boot{u}').glob('[0-9]*.npz'))) for u in qs)
+ first=chunks()
+ try:
+  while pending or active:
+   for u,p in list(active.items()):
+    if p.poll() is not None:ended(active.pop(u))
+   cpu=gate.current_cpu()
+   if pending and len(active)<3 and m.ready(len(active),cpu,mem()) and mem()['commitMB']>3500:
+    u=pending.pop(0);active[u]=child('statistics37.py',str(u))
+   n=chunks()
+   report('analysis',completed=71930,remaining=0,cpu=cpu,active=list(active),chunks=n,total=707,
+          eta=stamp(time.time()+(707-n)*(time.time()-start)/max(1,n-first)+120) if n>first else None)
+   if active or pending:time.sleep(8)
+ finally:
+  for p in active.values():log(stage='analysis drain',child=p.pid,exit=p.wait(),token=p.token)
+ assert chunks()==707
+ m.room();report('publishing',completed=71930,remaining=0)
+ ended(child('publish37.py','--publish'))
+ result=js(O/'publish.json')
+ assert result['ok'] and not result['test'] and (result['runs'],result['cells'],result['images'],result['ksPairs'])==(119000,28,21,336)
+ for n,digest in result['archives'].items():
+  assert sha(O/'final'/n)==digest
+  gate.crc(O/'final'/n)
+ assert sha(B/'FROZEN.json')==js(B/'early_complete.json')['frozen']
+ atomic(W/'verified.json',result)
+ report('complete',completed=71930,remaining=0,total=119000,percent=100)
+
+def main():
+ if (W/'verified.json').exists():return
+ seal()
+ release()
+ if (O/'stop').exists():state('paused');return
+ m.launch=launch;m.close=close
+ report('checking graphs',completed=0,remaining=71930)
+ m.room();plan=list(rows(O/'plan.csv'));assert len(plan)==7193
+ signatures=m.graphs(plan)
+ assert not processes()
+ m.room()
+ if run_jobs(plan,signatures):analysis()
+
+if __name__=='__main__':
+ assert sys.argv[1:]==['--wait']
+ # Same exclusivity as the prior manager, plus a separate waiter lock.
+ handle=lock('after38/waiter.lock')
+ legacy=lock('manager.lock')
+ LOG.mkdir(exist_ok=True)
+ try:
+  main()
+  atomic(W/'exit.json',dict(time=stamp(),exit=0))
+ except BaseException:
+  problem=traceback.format_exc()
+  state('blocked',error=problem,action='Inspect the failing check, process logs and original files before resuming. Do not edit completion markers.')
+  atomic(W/'exit.json',dict(time=stamp(),exit=1,error=problem))
+  if (W/'proof.json').exists() and (O/'status.json').exists():m.report('blocked',reason=problem)
+  raise

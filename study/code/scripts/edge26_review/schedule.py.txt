@@ -1,0 +1,38 @@
+from pathlib import Path
+import pandas as pd,numpy as np
+root=Path('output/edge26-fractal')
+out=root/'review'
+final=Path((root/'latest.txt').read_text())
+bench=pd.read_csv(out/'cost_mean.csv')
+old=pd.read_csv('output/edge25/production/progress.log',sep=' ',header=None)
+anchor=(old[6]/old[4]).groupby(old[2]).mean()
+cost=pd.read_csv(final/'cost.csv')
+def unit(l,k):
+ if l<128:
+    z=cost[(cost['mode']=='rep')&(cost.L==l)]
+    u=z.groupby('K')[['bfs','hist','save']].mean()
+    return np.array([anchor[l]+z.restore.mean()+z.gen.mean()/10,sum(np.interp(k,u.index,u[c]) for c in u),.003,20000,z.peak.max()])
+ a=bench[(bench.L==l)&(bench.K==k)].iloc[0]
+ return np.array([anchor.get(l,a.spp)+a.restore+a.gen/10,a.bfs+a['hist']+a.save,.003+a.analysis,20000 if l<512 else 35000 if l==512 else 90000,a.peak])
+plans=[]
+def add(name,design,k):
+ t=sum(n*unit(l,k) for l,n in design)
+ sim,bfs,an=t[:3]/[21600,21600,3600]
+ plans.append(dict(plan=name,trials=sum(n for _,n in design),K=k,SPP_h=sim,BFS_h=bfs,analysis_h=an,total_h=sim+bfs+an,plus25_h=(sim+bfs+an)*1.25,storage_GB=t[3]/1e9,peak6_MB=max(unit(l,k)[4] for l,n in design)*6/1e6,threads=6))
+for tag,k in zip('ABC',[256,512,1024]):add(tag,[(l,19000) for l in [32,64,128,256]],k)
+for k in [64,128,256]:
+ for tag,inputs in [('D',[(512,19000)]),('E',[(1024,800)]),('F',[(1024,4000)]),('G',[(l,19000) for l in [32,64,128,256,512]]),('H',[(512,4200),(1024,800)])]:
+    add(tag,inputs,k)
+p=pd.DataFrame(plans);p.to_csv(out/'plans.csv',index=False)
+print(p.query('K==128 or plan in ["A","B","C"]').round(3).to_string(index=False))
+budgets=[]
+for h in [3,6,10,12,24,48]:
+ left=.8*h
+ counts=[]
+ for l,n,b in [(512,4200,10),(1024,800,8),(1024,3200,8),(512,16000,80)]:
+    s=unit(l,128);t=(s[0]+s[1])/21600+s[2]/3600
+    num=min(n,int(left/(t*b))*b)
+    left-=num*t;counts.append(num)
+ budgets.append([h,*counts,.8*h-left])
+s=pd.DataFrame(budgets,columns=['hours','fill512','pilot1024','extend1024','focus512','estimate_h'])
+print(s);s.to_csv(out/'budgets.csv',index=False)

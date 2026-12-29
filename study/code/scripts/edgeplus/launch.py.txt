@@ -1,0 +1,147 @@
+from engine import *
+import msvcrt,traceback,shutil,zlib
+from collections import Counter
+d=base/'production'
+def fingerprint():
+ files=[*src.glob('*.py'),base/'plan.csv',base/'seedcheck.json',base/'original/structure.csv',base/'original/distance.csv.gz',base/'original/profiles.csv.gz',old.base/'analysis-1bdd5492/trials.csv.gz']
+ files.extend([base/'conditions.csv',base/'estimate.json'])
+ h=hashlib.sha256(old.signature().encode())
+ for f in sorted(files):h.update(f.read_bytes())
+ return h.hexdigest()
+def guard():
+ assert sys.flags.optimize==0 and old.signature()==(old.base/'production/fingerprint').read_text()
+ report=json.loads((base/'seedcheck.json').read_text())
+ assert report['files'] and not report['errors'] and not report['overlap']
+ assert json.loads((base/'audit.json').read_text())['trials']==76000
+ assert shutil.disk_usage(base).free>7e9
+def jobs():
+ with (base/'plan.csv').open() as f:
+    return [(r['id'],int(r['L']),float(r['q']),int(r['seed']),int(r['reps']),64,'all') for r in csv.DictReader(f)]
+def dry():
+ guard()
+ js=jobs()
+ assert len(set(j[0] for j in js))==len(js)
+ seen=set()
+ counts=Counter()
+ for j in js:
+    name,l,q,seed,n,_,_=j
+    assert j==job(l,q,int(name[-3:]),n)
+    counts[l,q]+=n
+    for k in [0,99]+[10*i+b for i in range(n) for b in range(1,6)]:
+        assert 262600000000000<=seed+k<262600008000000 and seed+k not in seen
+        seen.add(seed+k)
+ with (base/'conditions.csv').open() as f:
+    assert counts=={(int(x['L']),float(x['q'])):int(x['added']) for x in csv.DictReader(f)}
+ estimates=json.loads((base/'estimate.json').read_text())
+ assert estimates['trials']==sum(counts.values()) and estimates['predicted_sim_hours']<9.65 and estimates['archive_bytes']<3e9
+ print('batches',len(js),'trials',sum(j[4] for j in js),'seed slots',len(seen))
+def scan(folder,js,recover=False):
+ paths={p.stem for p in folder.glob('*.zip')}
+ assert paths<={j[0] for j in js}
+ done=set()
+ for j in js:
+    if j[0] not in paths:continue
+    p=folder/(j[0]+'.zip')
+    try:validate(p,j)
+    except (AssertionError,zipfile.BadZipFile,EOFError,KeyError,ValueError,IndexError,UnicodeError,zlib.error):
+        if not recover:raise
+        p.rename(folder/(j[0]+'.bad-'+uuid.uuid4().hex))
+        continue
+    done.add(j[0])
+ return done
+def analyze():
+ target=base/('analysis-'+uuid.uuid4().hex[:8])
+ sp.run([sys.executable,'-B',src/'analysis.py',target],check=True)
+ (base/'analysis_path.txt').write_text(str(target))
+def campaign(folder,js,smoke=False):
+ start=time.time()
+ (folder/'runner.pid').write_text(str(os.getpid()))
+ (folder/'errors.log').touch()
+ done=scan(folder,js,True)
+ pending=iter(j for j in js if j[0] not in done)
+ planned=Counter();counts=Counter()
+ weights=json.loads((base/'estimate.json').read_text())['seconds']
+ def cost(j):return weights[str(j[1])]*j[4]
+ left=sum(cost(j) for j in js if j[0] not in done)
+ initial=left
+ for j in js:
+    planned[j[0][:-4]]+=j[4]
+    counts[j[0][:-4]]+=j[4] if j[0] in done else 0
+ def status(stage):
+    elapsed=time.time()-start
+    eta=left/6*(1 if initial-left<600 else 6*elapsed/(initial-left))
+    old.writejson(folder/'progress.json',dict(stage=stage,pid=os.getpid(),started=start,updated=time.time(),elapsed=elapsed,eta_seconds=max(0,eta),completed=sum(counts.values()),total=sum(planned.values()),conditions=counts,planned=planned))
+ def stop():return (folder/'stop').exists() or time.time()-start>=9.65*3600
+ status('running')
+ try:
+    with cf.ThreadPoolExecutor(6) as pool,(folder/'progress.log').open('a') as log:
+        active={}
+        while True:
+            while len(active)<6 and not stop():
+                j=next(pending,None)
+                if not j:break
+                active[pool.submit(execute,folder,j)]=j
+            if not active:break
+            ready,_=cf.wait(active,timeout=10,return_when=cf.FIRST_COMPLETED)
+            for f in ready:
+                j=active.pop(f);r=f.result()
+                counts[j[0][:-4]]+=j[4];done.add(j[0]);left-=cost(j)
+                print(time.time(),*r,file=log,flush=True)
+            status('draining' if stop() else 'running')
+ finally:close()
+ if len(done)!=len(js):status('paused');return
+ status('verifying')
+ assert len(scan(folder,js))==len(js)
+ if not smoke:
+    assert fingerprint()==(folder/'fingerprint').read_text()
+    status('analyzing');analyze()
+ status('complete')
+def test():
+ dry()
+ t=base/('validation-'+uuid.uuid4().hex[:6]);t.mkdir()
+ js=[job(128,q,0,2,'T') for q in [0,.0525,.08,1.]]
+ (t/'stop').touch();campaign(t,js,True)
+ assert json.loads((t/'progress.json').read_text())['stage']=='paused'
+ (t/'stop').rename(t/'paused-marker')
+ campaign(t,js,True)
+ p=t/(js[1][0]+'.zip')
+ with zipfile.ZipFile(p) as z:original=[z.read(n) for n in z.namelist()]
+ p.write_bytes(b'test-only damaged fixture')
+ campaign(t,js,True)
+ with zipfile.ZipFile(p) as z:assert original==[z.read(n) for n in z.namelist()]
+ assert len(list(t.glob('*.bad-*')))==1
+ sp.run([sys.executable,'-B',src/'analysis.py',t/'analysis','test'],check=True)
+ (base/'passed').write_text(fingerprint())
+ print('PASS',t)
+def main(action):
+ if action=='Status':
+    print((d/'progress.json').read_text());return
+ if action=='Stop':(d/'stop').touch();return
+ lock=(base/'lock').open('a+b')
+ msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+ if action=='Benchmark':bench();return
+ if action=='DryRun':dry();return
+ if action=='Test':test();return
+ guard()
+ sig=fingerprint()
+ assert (base/'passed').read_text()==sig
+ js=jobs()
+ if action=='Start':
+    d.mkdir();(d/'fingerprint').write_text(sig)
+ else:
+    assert sig==(d/'fingerprint').read_text()
+    if action in ('Verify','Analyze'):
+        assert len(scan(d,js))==len(js)
+        print('verified',sum(j[4] for j in js))
+        if action=='Analyze':analyze()
+        return
+    assert action=='Resume'
+    if (d/'stop').exists():(d/'stop').rename(d/('stop-'+uuid.uuid4().hex))
+ try:campaign(d,js)
+ except BaseException:
+    with (d/'errors.log').open('a') as f:traceback.print_exc(file=f)
+    if (d/'progress.json').exists():old.writejson(d/'progress.json',dict(json.loads((d/'progress.json').read_text()),stage='error'))
+    raise
+if __name__=='__main__':
+ if not __debug__:raise RuntimeError('Python -O disabled')
+ main(sys.argv[1])

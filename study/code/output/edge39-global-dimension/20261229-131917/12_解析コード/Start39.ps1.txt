@@ -1,0 +1,11 @@
+$ErrorActionPreference = 'Stop'
+$run = (Resolve-Path -LiteralPath "$PSScriptRoot\..").Path
+$root = (Resolve-Path -LiteralPath "$run\..\..\..").Path
+if (Test-Path -LiteralPath "$run\complete.json") { throw 'Already completed.' }
+$scriptPath = Join-Path $PSScriptRoot 'wait39.py'
+$python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$id = [DateTime]::Now.Ticks
+$arguments = @('-B','-u','-X','utf8',('"' + $scriptPath + '"'),'--wait')
+$p = Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput "$run\$id.out" -RedirectStandardError "$run\$id.err" -PassThru
+if ($p.WaitForExit(2400)) { throw "Early exit $($p.ExitCode). Inspect $run\$id.err." }
+$p | Select-Object Id,ProcessName,StartTime

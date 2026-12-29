@@ -1,0 +1,112 @@
+from accuracy import *
+import concurrent.futures as cf,msvcrt,traceback,datetime,uuid,shutil
+folder=root/'results'
+jobs=list(tasks())
+def stamp():
+    return datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+def signature():
+    h=hashlib.sha256(old.signature().encode())
+    for p in sorted([*src.glob('*.py'),*src.glob('*.java'),*(root/'classes').rglob('*.class'),root/'volume.csv.gz',Path('scripts/edgeplus/distance.py')]):h.update(p.read_bytes())
+    return h.hexdigest()
+def verify(j,p):
+    with zipfile.ZipFile(p) as z:assert z.testzip() is None
+    with np.load(p) as a:
+        meta=json.loads(str(a['meta']))
+        assert meta['id']==key(j) and meta['seed']==schedule(j)
+        if j[0]=='ctrl':assert str(a['ctrl']).startswith('ctrl 0 0');return
+        m=meta['M'];assert abs(a['ref'].sum()-m)<1e-6
+        if j[0] in ['bench','speed']:assert a['costs'][-1,0]==min(m,2048);return
+        assert a['costs'][-1,0]==m and a['samples'].shape==(10,100,14)
+        assert np.array_equal(a['distance'][:,1],np.minimum(K,m))
+        assert np.isfinite(a['curves']).all()
+        if m<=4096:assert abs(a['distance'][-1,6])<1e-9
+def execute(j):
+    target=folder/(key(j)+'.npz')
+    tmp=folder/(key(j)+uuid.uuid4().hex+'.part')
+    with tmp.open('xb') as f:elapsed=compute(j,f,folder)
+    verify(j,tmp);tmp.rename(target)
+    return elapsed
+def scan(repair=False):
+    done=set()
+    for j in jobs:
+        p=folder/(key(j)+'.npz')
+        if not p.exists():continue
+        try:verify(j,p)
+        except Exception:
+            if not repair:raise
+            p.rename(folder/(key(j)+uuid.uuid4().hex+'.bad'));continue
+        done.add(j)
+    return done
+def weight(j):
+    mode,l,q,i=j
+    if mode=='ctrl':return 1
+    if mode=='speed':return 1
+    if mode=='bench':return {128:1,256:4,512:25,1024:200}[l]
+    if mode=='init':return {32:.6,64:1.3,128:12,256:170}[l]
+    return {32:.5,64:1,128:3,256:34 if q<=.06 else 16}[l]
+def main(action):
+    if action=='Status':print((root/'progress.json').read_text());return
+    if action=='Stop':(root/'STOP').touch();return
+    if not __debug__:raise ValueError('No -O')
+    lock=(root/'lock').open('a+b');msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+    assert len(set(map(key,jobs)))==len(jobs)==len(set(map(schedule,jobs)))
+    assert old.signature()==(data/'fingerprint').read_text()
+    marker=root/'signature'
+    if action=='Start':
+        with marker.open('x') as f:f.write(signature())
+        pd.DataFrame([dict(mode=j[0],L=j[1],q=j[2],index=j[3],id=key(j),seed=schedule(j),cost=weight(j)) for j in jobs]).to_csv(root/'plan.csv',index=False)
+    elif action!='Test':assert signature()==marker.read_text()
+    if action in ['Test','Verify','Analyze']:
+        done=scan()
+        print('verified',len(done),'/',len(jobs))
+        if action=='Test':
+            assert len(done)>=5
+            print('hours',sum(map(weight,jobs))/21600)
+            return
+        assert len(done)==len(jobs)
+        if action=='Analyze':post()
+        return
+    assert action in ('Start','Resume')
+    if action=='Resume' and (root/'STOP').exists():(root/'STOP').rename(root/('stop-'+uuid.uuid4().hex))
+    assert shutil.disk_usage(root).free>10e9
+    (root/'runner.pid').write_text(str(os.getpid()));(root/'errors.log').touch()
+    started=stamp();begin=time.time();done=scan(True);initial=set(done)
+    def stopped():return (root/'STOP').exists() or time.time()-begin>9.7*3600
+    def status(stage,n=6):
+        elapsed=time.time()-begin;left=sum(weight(j) for j in jobs if j not in done)
+        work=sum(weight(j) for j in done-initial)
+        eta=int(left/6*(np.clip(elapsed*6/work,.4,3) if work>1000 else 1)+(300 if stage!='complete' else 0))
+        old.writejson(root/'progress.json',dict(stage=stage,started=started,updated=stamp(),pid=os.getpid(),workers=n,elapsed_s=elapsed,eta_s=eta,
+            finish_estimate=datetime.datetime.fromtimestamp(time.time()+eta).astimezone().isoformat(timespec='seconds'),
+            complete=len(done),total=len(jobs),by_mode={m:sum(j[0]==m for j in done) for m in sorted(set(j[0] for j in jobs))}))
+    status('running')
+    with (root/'progress.log').open('a') as log:
+        for mode,n in [('rep',6),('init',6),('replay',6),('speed',4),('speed',6),('speed',8),('bench',6),('ctrl',6)]:
+            todo=iter(j for j in jobs if j not in done and j[0]==mode and (mode!='speed' or j[3]//100==n))
+            with cf.ThreadPoolExecutor(n) as pool:
+                active={}
+                while True:
+                    while len(active)<n and not stopped():
+                        j=next(todo,None)
+                        if not j:break
+                        active[pool.submit(execute,j)]=j
+                    if not active:break
+                    ready,_=cf.wait(active,timeout=20,return_when=cf.FIRST_COMPLETED)
+                    for f in ready:
+                        j=active.pop(f);elapsed=f.result();done.add(j)
+                        print(stamp(),key(j),elapsed,n,file=log,flush=True)
+                    status('draining' if stopped() else mode,n)
+            if stopped():status('paused',0);return
+    status('verifying',0);assert len(scan())==len(jobs)
+    status('analysis',1);post();status('complete',0)
+def post():
+    sp.run([sys.executable,'-B',src/'finish.py'],check=True)
+if __name__=='__main__':
+ try:main(sys.argv[1])
+ except Exception:
+    if sys.argv[1] in ['Start','Resume']:
+        with (root/'errors.log').open('a') as f:traceback.print_exc(file=f)
+        if (root/'progress.json').exists():
+            p=json.loads((root/'progress.json').read_text())
+            if p['pid']==os.getpid():old.writejson(root/'progress.json',dict(p,stage='error',updated=stamp()))
+    raise

@@ -1,0 +1,331 @@
+"""Windows-local, single-owner run. Prior campaign directories are read-only."""
+from datetime import datetime
+from pathlib import Path
+import csv
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import zipfile
+
+RUN = Path(__file__).resolve().parent
+PROJECT = RUN.parents[2]
+H = PROJECT / 'output/edge38/20261229-0226'
+A = PROJECT / 'output/edge37/20261228-2334'
+W = A / 'after38'
+D = PROJECT / 'output/edge39-global-dimension/20261229-131917'
+STATUS = {'edge38': H/'status.json', 'edge37': W/'state.json', 'edge39': D/'state.json'}
+SIZES = (64, 128, 256, 512, 1024)
+PACKS = {'Professor_L512_fineQ.zip', 'Professor_AllSizes_fineQ.zip', 'Analysis_fineQ.zip'}
+PACKS39 = {'Professor_Edge39.zip', 'GlobalDimension_Figures.zip',
+           'GlobalDimension_Analysis.zip', 'Edge39_All.zip'}
+_mutex = threading.Lock()
+_last_check = _last_scan = 0.
+_busy = []
+_started = None
+
+
+def require(ok, detail):
+    if not ok:
+        raise RuntimeError(str(detail))
+
+
+def stamp():
+    return datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def read(path):
+    for i in range(6):
+        try:
+            return json.loads(path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            if i == 5:
+                raise
+            time.sleep(.3*(i+1))
+
+
+def write(name, data):
+    path = RUN / name
+    tmp = path.with_suffix('.part-'+str(os.getpid()))
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding='utf8')
+    for i in range(12):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == 11:
+                raise
+            time.sleep(.2*(i+1))
+
+
+def state(stage, **kw):
+    with _mutex:
+        entry = dict(kw, stage=stage, time=stamp(), pid=os.getpid(), started=_started)
+        write('state.json', entry)
+        with (RUN/'events.jsonl').open('a', encoding='utf8') as f:
+            print(json.dumps(entry, ensure_ascii=False, default=str), file=f)
+
+
+def ticks():
+    t = [ctypes.c_ulonglong() for _ in range(3)]
+    require(ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, t)), 'GetSystemTimes')
+    return t[0].value, t[1].value+t[2].value
+
+
+def sample_resources():
+    v = (ctypes.c_ulonglong*8)()
+    v[0] = 64
+    require(ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(v)), 'GlobalMemoryStatusEx')
+    i, t = ticks()
+    time.sleep(.4)
+    j, u = ticks()
+    return dict(cpu=round(100*(1-(j-i)/max(1, u-t)), 2),
+                freeMB=v[2] >> 20, commitMB=v[4] >> 20, diskGB=shutil.disk_usage(RUN).free >> 30)
+
+
+def enough(m):
+    return m['cpu'] < 88 and m['freeMB'] >= 3600 and m['commitMB'] >= 2200 and m['diskGB'] >= 10
+
+
+def classify(snap):
+    for name in STATUS:
+        s = snap[name]
+        require(int(s['pid']) > 0 and s['stage'] not in
+                ('blocked', 'paused', 'failed', 'error', 'interrupted'), (name, s))
+    for name in STATUS:
+        if snap[name]['stage'] != 'complete':
+            return 'waiting_'+name
+    h, w, d = (snap[n] for n in ('edge38', 'edge37', 'edge39'))
+    require(h['completed'] == h['total'] == 5000, h)
+    require(w['completed'] == 71930 and w['total'] == 119000 and w['remaining'] == 0, w)
+    require(d['exit'] == 0 and set(d['archives']) == PACKS39, d)
+    return 'finished'
+
+
+def witness():
+    """Observe current managers directly, retaining handles to avoid PID reuse."""
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    handles, pids, codes = {}, {}, {}
+    first = True
+    try:
+        while True:
+            snap = {name: read(path) for name, path in STATUS.items()}
+            for name, s in snap.items():
+                pid = int(s['pid'])
+                require(pids.setdefault(name, pid) == pid, (name, 'manager changed', pids, pid))
+                if name in codes:
+                    require(s['stage'] == 'complete', (name, s))
+                    continue
+                if first and s['stage'] == 'complete':
+                    # An earlier run can already have exited at setup. Require its on-disk
+                    # exit receipt plus the process census in guard() before any heavy IO.
+                    codes[name] = 'persisted'
+                    continue
+                if name not in handles:
+                    handles[name] = ctypes.c_void_p(k.OpenProcess(0x101000, 0, pid))
+                    require(handles[name].value, (name, 'missing manager or denied query', pid))
+                result = k.WaitForSingleObject(handles[name], 0)
+                if result == 258:
+                    continue
+                code = ctypes.c_ulong()
+                require(result == 0 and k.GetExitCodeProcess(handles[name], ctypes.byref(code)),
+                        (name, 'exit unavailable', result))
+                codes[name] = code.value
+                snap[name] = read(STATUS[name])
+                require(code.value == 0 and snap[name]['stage'] == 'complete',
+                        (name, 'prior process failed', code.value, snap[name]))
+            first = False
+            phase = classify(snap)
+            if phase == 'finished' and len(codes) == len(STATUS):
+                write('exits40.json', dict(time=stamp(), pids=pids, exits=codes, prior=snap))
+                return snap
+            brief = {name: {key: s[key] for key in ('stage','pid','time','L','completed',
+                     'sizeDone','total','eta','sizeETA','percent','chunks') if key in s}
+                     for name,s in snap.items()}
+            state('waiting_exit' if phase == 'finished' else phase, prior=brief,
+                  exits=codes, completed=0, remaining=1500, **sample_resources())
+            time.sleep(30)
+    finally:
+        for handle in handles.values():
+            if handle.value:
+                k.CloseHandle(handle)
+
+
+def other_busy(owner=None):
+    """A low-frequency census. Keep all of our own subprocesses out of the result."""
+    global _busy, _last_scan
+    if _last_scan and time.monotonic()-_last_scan < 25:
+        return bool(_busy)
+    # Only run a census after all three prior managers have exited. No command lines
+    # are returned or stored, just the other project process IDs.
+    script = r"""
+$ErrorActionPreference='Stop'
+$owner=__OWNER__
+$p=@(Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe' OR Name='python.exe' OR Name='pythonw.exe' OR Name='powershell.exe' OR Name='pwsh.exe'")
+$ours=@($owner,$PID)
+do {
+  $n=$ours.Count
+  foreach ($r in $p) {
+    if ($ours -contains $r.ParentProcessId -and $ours -notcontains $r.ProcessId) { $ours+=$r.ProcessId }
+  }
+} while ($ours.Count -gt $n)
+$jobs=@(foreach ($r in $p) {
+  if ($ours -contains $r.ProcessId) { continue }
+  $c=$r.CommandLine
+  if ($r.Name -match '^java' -and $c -match '\bspp\.[A-Za-z]|[\\/]spp-2d-lattice[\\/].*(?:\.jar|[\\/]classes)|\bOpt37\b') { [int]$r.ProcessId; continue }
+  if ($r.Name -match '^python' -and $c -match '(?:[\\/]spp-2d-lattice[\\/]|(?:output|scripts)[\\/](?:edge|spp|method|scaling))[^"\r\n]*\.py\b|(?:^|\s|[\\/])(?:run38|after37|wait39|run40|wait40|manager|manage|production)\.py\b') { [int]$r.ProcessId; continue }
+  if ($r.Name -match '^(powershell|pwsh)' -and $c -match '(?:-File\s+|^)(?:.*spp-2d-lattice[\\/]|.*(?:output|scripts)[\\/](?:edge|spp|method|scaling)).*\.ps1\b') { [int]$r.ProcessId }
+})
+ConvertTo-Json -InputObject $jobs -Compress
+"""
+    try:
+        p = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                            script.replace('__OWNER__', str(int(owner or os.getpid())))], capture_output=True,
+                           check=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=45)
+        _busy = json.loads(p.stdout)
+        require(isinstance(_busy, list), 'unusable process census')
+    except Exception:
+        _busy = ['process query failed']
+        traceback.print_exc()
+    _last_scan = time.monotonic()
+    return bool(_busy)
+
+
+def guard():
+    global _last_check
+    if _last_check and time.monotonic()-_last_check < 8:
+        return
+    while True:
+        m = sample_resources()
+        if enough(m) and not other_busy():
+            _last_check = time.monotonic()
+            return
+        state('resource_wait', busy=_busy, **m)
+        time.sleep(25)
+
+
+def sha(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def archive(path, count=None, digest=None):
+    guard()
+    if digest is not None:
+        require(sha(path) == digest, (path, 'hash mismatch'))
+    with zipfile.ZipFile(path) as z:
+        entries = z.namelist()
+        require(entries and len(entries) == len(set(entries)), (path, 'empty or duplicate entries'))
+        require(count is None or len(entries) == count, (path, len(entries), count))
+        require(any(i.file_size for i in z.infolist()) and z.testzip() is None, (path, 'CRC'))
+    return len(entries)
+
+
+def csvcount(path):
+    with path.open(encoding='utf-8-sig', newline='') as f:
+        return sum(1 for _ in csv.DictReader(f))
+
+
+def verify_prior(snap):
+    require(classify(snap) == 'finished', 'prior results not complete')
+    guard()
+    state('verifying_edge38')
+    h, w, d = (snap[n] for n in ('edge38', 'edge37', 'edge39'))
+    require(read(H/'managerExit.json')['exit'] == 0 and read(H/'complete.json')['n'] == 5000,
+            'edge38 final run did not finish normally')
+    receipt = read(W/'proof.json')
+    ev, p = receipt['evidence'], receipt['report']['proof38']
+    require(receipt['exit38']['pid'] == h['pid'] and receipt['exit38']['exit'] == 0
+            and ev['status38'] == h and p['run'] == H.name and p['unique_histories'] == 5000,
+            'edge38 run identity/exit')
+    require(all(p[k] is True for k in ('all_sizes_final', 'all_jobs_exited_ok', 'production_only',
+                'plan_ids_equal', 'analysis_ok', 'figures_ok', 'artifacts_ok')), 'edge38 checks')
+    require(all(p[k] == 0 for k in ('remaining','duplicates','errors','active_workers')), p)
+    cells = {(r['L'], r['q100']): r['n'] for r in p['counts']}
+    require(len(p['counts']) == 50 and cells == {(l,q):100 for l in SIZES
+            for q in (0,1,2,3,4,5,6,7,10,100)}, 'edge38 counts')
+    stats = next(H.glob('10_*'))
+    for l in SIZES:
+        require(read(stats/f'done{l}.json')['count'] == 1000, l)
+        require(csvcount(stats/f'audit{l}.csv') == 1000 and csvcount(stats/f'summary{l}.csv') == 410, l)
+    require(read(stats/'final38.py-0.json')['exit'] == 0, 'edge38 final analysis')
+    checked = {}
+    for name in ('Professor_L512','L512_Analysis','AllSizes','Report','Analysis'):
+        mark = ev['archives'][name]
+        checked['38/'+name] = archive(H/(name+'.zip'), mark['files'], mark['sha256'])
+    state('verifying_edge37')
+    for s in (w, read(A/'status.json')):
+        require(s['stage'] == 'complete' and s['pid'] == w['pid'] and s['completed'] == 71930
+                and s['total'] == 119000 and s['remaining'] == 0, s)
+    require(read(W/'exit.json')['exit'] == 0, 'edge37 process exit')
+    v = read(W/'verified.json')
+    require(v == read(A/'publish.json') and v['ok'] and not v['test'] and
+            (v['runs'],v['cells'],v['images'],v['comparisonImages'],v['ksPairs'],v['validation'])
+            == (119000,28,21,21,336,1400), 'edge37 publish validation')
+    require(sha(A/'final/FROZEN.json') == v['frozen'], 'edge37 frozen estimates')
+    for name in ('DataCollapse_OLS.zip', 'Analysis.zip'):
+        checked['37/'+name] = archive(A/'final'/name, 7 if name == 'DataCollapse_OLS.zip' else None,
+                                      v['archives'][name])
+    state('verifying_edge39')
+    complete = read(D/'complete.json')
+    require(complete['exit'] == 0 and complete['archives'] == d['archives'] and
+            complete['start'] == d['start'], 'edge39 completion receipt')
+    require(csvcount(next(D.glob('02_*/means.csv'))) == 650 and
+            csvcount(next(D.glob('03_*/global.csv'))) == 390 and
+            csvcount(next(D.glob('04_*/local.csv'))) == 520, 'edge39 tables')
+    require(next(D.glob('13_*/REPORT.md')).stat().st_size > 0, 'edge39 report')
+    for name in sorted(PACKS39):
+        checked['39/'+name] = archive(D/name, complete['archives'][name])
+    for name, path in STATUS.items():
+        require(snap[name] == read(path), (name, 'prior state changed during verification'))
+    write('proof40.json', dict(time=stamp(), prior=snap, verified=checked))
+
+
+def main():
+    global _started
+    import msvcrt
+    with (RUN/'wait40.lock').open('a+b') as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        require(not (RUN/'complete.json').exists(), 'already complete')
+        _started = stamp()
+        try:
+            require(sys.flags.optimize == 0, 'checks require normal Python execution')
+            require(ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 64), 'IDLE priority')
+            os.chdir(RUN)
+            for k in ('OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','OMP_NUM_THREADS','NUMEXPR_NUM_THREADS',
+                      'BLIS_NUM_THREADS','VECLIB_MAXIMUM_THREADS'):
+                os.environ[k] = '1'
+            os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+            for k, sub in [('MPLCONFIGDIR','mpl-cache'),('TEMP','tmp'),('TMP','tmp'),('TMPDIR','tmp')]:
+                (RUN/sub).mkdir(exist_ok=True)
+                os.environ[k] = str(RUN/sub)
+            prior = witness()
+            verify_prior(prior)
+            guard()
+            state('released', completed=0, remaining=1500)
+            from run40 import run
+            run()
+            state('verifying_edge40', completed=1500, remaining=0)
+            v = read(RUN/'verified40.json')
+            require(v['validated'] is True and v['completed'] == 1500 and set(v['archives']) == PACKS,
+                    'missing edge40 verification')
+            checked = {n: archive(RUN/n, digest=v['archives'][n]) for n in sorted(PACKS)}
+            write('complete.json', dict(time=stamp(), exit=0, completed=1500, archives=checked))
+            state('complete', completed=1500, remaining=0, total=1500, exit=0, archives=checked)
+        except BaseException:
+            state('blocked', exit=1, error=traceback.format_exc())
+            raise
+
+
+if __name__ == '__main__':
+    require(sys.argv[1:] == ['--wait'], 'use --wait')
+    sys.modules['wait40'] = sys.modules[__name__]
+    main()

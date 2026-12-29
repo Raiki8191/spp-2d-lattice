@@ -1,0 +1,244 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Prepare','Test','Smoke','Benchmark','Pilot','Run','Status','Validate','Plot')]
+    [string]$Action = 'Prepare',
+    [ValidateRange(2,1024)][int]$L = 512,
+    [ValidateSet('1','2','N','all')][string]$Budget = 'all',
+    [ValidateRange(1,20)][int]$Runs = 10,
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')][string]$ExperimentId = 'main-v1',
+    [string]$Config = '',
+    [ValidateRange(0,864000)][double]$TimeLimitSeconds = 0,
+    [ValidateSet('auto','original','exact-local')][string]$Engine = 'auto',
+    [string]$GradleUserHome,
+    [switch]$UseGradle,
+    [switch]$DryRun,
+    [switch]$Deep
+)
+throw 'Historical OBC workflow retired. Use scripts/run-pbc-experiment.ps1. Its exact-local OBC engine has not been validated for the torus and must not be relabeled PBC.'
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if (-not $Config) { $Config = Join-Path $PSScriptRoot 'experiment.json' }
+$configPath = [IO.Path]::GetFullPath($Config)
+if (-not $configPath.StartsWith($repo + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Config must be inside this repository.' }
+$settings = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($settings.schema -ne 'lattice-curves-v1' -or $settings.campaign -ne 'lattice-curves-2026-10-29' -or $settings.workers -ne 1) { throw 'Invalid configuration (this runner is sequential).' }
+if ([double]$settings.p_stop -le 0 -or [double]$settings.p_stop -gt 1) { throw 'Invalid p_stop' }
+$java = (Get-Command java -ErrorAction Stop).Source
+$javac = (Get-Command javac -ErrorAction Stop).Source
+$python = (Get-Command python -ErrorAction Stop).Source
+$campaignBase = Join-Path $repo ('app\out\' + $settings.campaign)
+$root = Join-Path $campaignBase $ExperimentId
+$budgets = if ($Budget -eq 'all') { @('1','2','N') } else { @($Budget) }
+$stamp = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID
+$classes = $null
+$implementation = $null
+
+function Write-NewJson($Path, $Value) {
+    $json = $Value | ConvertTo-Json -Depth 12
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json + [Environment]::NewLine)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew)
+    try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
+}
+function Get-Sources {
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'app\src\main\java\spp') -Filter '*.java' -File | ForEach-Object FullName)
+    @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.java' -File | ForEach-Object FullName)
+}
+function Get-SourceHash {
+    $lines = @(Get-Sources | Sort-Object | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash + ' ' + $_.Substring($repo.Length) })
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))))).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+function Invoke-Checked($Exe, [string[]]$Arguments) {
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Exe $($Arguments -join ' ')" }
+}
+function New-Build {
+    $build = Join-Path $campaignBase ('preparation\build=' + $stamp)
+    [IO.Directory]::CreateDirectory($build) | Out-Null
+    $script:classes = Join-Path $build 'classes'
+    [IO.Directory]::CreateDirectory($script:classes) | Out-Null
+    $sources = @(Get-Sources)
+    Invoke-Checked $javac (@('-encoding','UTF-8','-d',$script:classes) + $sources)
+    $script:implementation = [string](& $java '-cp' $script:classes 'spp.LatticeCurveRun' '--fingerprint')
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot fingerprint compiled classes' }
+    Write-NewJson (Join-Path $build 'build.json') ([ordered]@{source_sha256=(Get-SourceHash); built_at=(Get-Date).ToString('o'); classes=$script:classes; sources=$sources})
+    Write-Host "Prepared classes: $script:classes (no simulation started)"
+}
+function Get-Build {
+    $buildBase = Join-Path $campaignBase 'preparation'
+    if (-not (Test-Path -LiteralPath $buildBase)) { throw 'Run -Action Prepare first.' }
+    $builds = @(Get-ChildItem -LiteralPath $buildBase -Directory | Sort-Object Name -Descending)
+    foreach ($build in $builds) {
+        $record = Join-Path $build.FullName 'build.json'
+        if (Test-Path -LiteralPath $record) {
+            $data = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+            if ($data.source_sha256 -ne (Get-SourceHash)) { throw 'Sources changed. Run -Action Prepare again before simulation.' }
+            $script:classes = $data.classes
+            $script:implementation = [string](& $java '-cp' $script:classes 'spp.LatticeCurveRun' '--fingerprint')
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot fingerprint compiled classes' }
+            return
+        }
+    }
+    throw 'No complete build. Run -Action Prepare first.'
+}
+function Get-Engine([string]$B) {
+    if ($Engine -ne 'auto') { $result = $Engine }
+    elseif ($B -eq 'N') { $result = [string]$settings.unbounded_engine }
+    else { $result = [string]$settings.finite_engine }
+    if ($B -eq 'N' -and $result -eq 'exact-local') { throw 'exact-local supports C1/2 only' }
+    return $result
+}
+function Ensure-Campaign {
+    [IO.Directory]::CreateDirectory($root) | Out-Null
+    $identity = [ordered]@{schema=$settings.schema; config_sha256=(Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash; source_sha256=(Get-SourceHash); implementation_sha256=$implementation; experiment_id=$ExperimentId; base_seed=[string]$settings.base_seed; p_stop=[double]$settings.p_stop; engine_override=$Engine}
+    $path = Join-Path $root 'campaign.json'
+    $serialized = $identity | ConvertTo-Json -Compress
+    if (Test-Path -LiteralPath $path) {
+        $old = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json | ConvertTo-Json -Compress
+        if ($old -ne $serialized) { throw 'Campaign identity/config/code differs. Use a new ExperimentId; completed data will not be combined.' }
+    } else { Write-NewJson $path $identity }
+}
+function Get-Seed([int]$Size, [string]$B, [int]$Index, [bool]$Pilot) {
+    # Disjoint signed-long keys for sizes/budgets/indices; SeedUtils derives RNG streams.
+    $budgetIndex = if ($B -eq '1') { 0 } elseif ($B -eq '2') { 1 } else { 2 }
+    [long]$key = [long]::Parse([string]$settings.base_seed) + [long]$Size * 1000000 + $budgetIndex * 10000 + $Index
+    if ($Pilot) { $key += 1000000000000 }
+    return [string]$key
+}
+function Verify-Attempt([string]$Attempt, [bool]$RequireComplete) {
+    $report = Join-Path $Attempt ('validation-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID + '.json')
+    $arguments = @((Join-Path $PSScriptRoot 'verify.py'),'--attempt',$Attempt,'--report',$report)
+    if ($RequireComplete) { $arguments += '--require-complete' }
+    if ($Deep) { $arguments += '--deep' }
+    Invoke-Checked $python $arguments
+}
+function Invoke-One([int]$Size, [string]$B, [int]$Index, [double]$Limit, [bool]$Pilot = $false) {
+    $kind = if ($Pilot) { 'pilot\' } else { '' }
+    $runRoot = Join-Path $root ($kind + ('L={0}\C={1}\run={2:D4}' -f $Size,$B,$Index))
+    if ($DryRun) {
+        [pscustomobject]@{action='PLAN_ONLY'; L=$Size; budget=$B; run_id=$Index; seed=(Get-Seed $Size $B $Index $Pilot); engine=(Get-Engine $B); p_stop=$settings.p_stop; time_limit_seconds=$Limit; run_directory=$runRoot}
+        return
+    }
+    [IO.Directory]::CreateDirectory($runRoot) | Out-Null
+    # Exclusive OS handle is released on Ctrl+C/process exit. The lock file remains as harmless metadata.
+    $lockPath = Join-Path $runRoot 'run.lock'
+    try { $lock = [IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
+    catch { throw "Another process owns $runRoot" }
+    try {
+        $completed = @(Get-ChildItem -LiteralPath $runRoot -Directory -Filter 'attempt=*' | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.complete') })
+        if ($completed.Count -gt 1) { throw "Multiple complete attempts at $runRoot" }
+        if ($completed.Count -eq 1) {
+            Verify-Attempt $completed[0].FullName $true
+            $saved = Get-Content -LiteralPath (Join-Path $completed[0].FullName 'summary.json') -Raw | ConvertFrom-Json
+            if ($saved.L -ne $Size -or [string]$saved.budget -ne $B -or $saved.run_id -ne $Index -or
+                [string]$saved.seed -ne (Get-Seed $Size $B $Index $Pilot) -or $saved.engine -ne (Get-Engine $B) -or
+                [double]$saved.p_stop -ne [double]$settings.p_stop -or $saved.implementation_sha256 -ne $implementation) {
+                throw "Completed attempt identity differs from requested run: $($completed[0].FullName)"
+            }
+            Write-Host "SKIP validated L=$Size C=$B run=$Index"
+            return
+        }
+        $attempt = Join-Path $runRoot ('attempt=' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID)
+        $logs = Join-Path $runRoot ('logs=' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID)
+        [IO.Directory]::CreateDirectory($logs) | Out-Null
+        $seedKey = Get-Seed $Size $B $Index $Pilot
+        $selectedEngine = Get-Engine $B
+        # Runner treats the seed key itself as its run seed; unique keys are never truncated to doubles.
+        $arguments = @(('-Xmx' + $settings.heap_mb + 'm'),'-cp',$classes,'spp.LatticeCurveRun',"$Size",$B,"$Index",$seedKey,
+            ([double]$settings.p_stop).ToString('R',[Globalization.CultureInfo]::InvariantCulture),$selectedEngine,
+            $Limit.ToString('R',[Globalization.CultureInfo]::InvariantCulture),$attempt)
+        foreach ($argument in $arguments) { if ($argument.Contains('"')) { throw 'Unsupported quote in command argument' } }
+        $quoted = @($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+        Write-Host "START L=$Size C=$B run=$Index seed=$seedKey engine=$selectedEngine limit=$Limit"
+        Write-NewJson (Join-Path $logs 'command.json') ([ordered]@{executable=$java; arguments=$arguments; started_at=(Get-Date).ToString('o')})
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $process = Start-Process -FilePath $java -ArgumentList $quoted -WorkingDirectory $repo -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'stdout.log') -RedirectStandardError (Join-Path $logs 'stderr.log')
+        $null = $process.Handle
+        [long]$peak = 0; $hardKilled = $false; $finished = $false
+        try {
+            while (-not $process.HasExited) {
+                $process.Refresh()
+                try { $peak = [Math]::Max($peak,[long]$process.PeakWorkingSet64) } catch {}
+                if ($Limit -gt 0 -and $watch.Elapsed.TotalSeconds -gt $Limit + 60) {
+                    $process.Kill(); $hardKilled = $true; break
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            $process.WaitForExit(); $process.Refresh(); $finished = $true
+        } finally {
+            if (-not $finished -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit(); $hardKilled = $true }
+            $watch.Stop()
+            Write-NewJson (Join-Path $logs 'monitor.json') ([ordered]@{wall_seconds=$watch.Elapsed.TotalSeconds; peak_working_set_bytes=$peak; working_set_metric='OS PeakWorkingSet64 observed by 100ms polling; may miss terminal peak'; hard_killed=$hardKilled; exit_code=$(if ($process.HasExited) { $process.ExitCode } else { $null }); finished_at=(Get-Date).ToString('o')})
+        }
+        if ($hardKilled) { throw "Hard time limit/interruption; incomplete attempt preserved: $attempt" }
+        if ($process.ExitCode -ne 0) { throw "Simulation error, see $logs" }
+        Verify-Attempt $attempt (-not $Pilot -and $Limit -eq 0)
+        $summary = Get-Content -LiteralPath (Join-Path $attempt 'summary.json') -Raw | ConvertFrom-Json
+        Write-Host "END completed=$($summary.completed) reason=$($summary.termination_reason) p=$($summary.final_p) wall=$($summary.wall_seconds)s RSSpeak=$peak"
+    } finally { $lock.Dispose() }
+}
+
+Push-Location $repo
+try {
+    switch ($Action) {
+        'Prepare' { New-Build }
+        'Test' {
+            New-Build
+            if ($UseGradle) {
+                $oldGradle = $env:GRADLE_USER_HOME
+                try {
+                    if ($GradleUserHome) { $env:GRADLE_USER_HOME = $GradleUserHome }
+                    Invoke-Checked (Join-Path $repo 'gradlew.bat') @('--offline','--no-daemon','test')
+                } finally { $env:GRADLE_USER_HOME = $oldGradle }
+            } else {
+                & (Join-Path $PSScriptRoot 'test-support\Test-Legacy.ps1')
+                if (-not $?) { throw 'Offline legacy test launcher failed' }
+            }
+            Invoke-Checked $java @('-cp',$classes,'spp.ExactLocalRequestsCheck')
+            Invoke-Checked $python @('-m','pytest',(Join-Path $PSScriptRoot 'test_curves.py'),'-q','--basetemp',(Join-Path $campaignBase ('test-tmp\' + $stamp)))
+        }
+        'Smoke' {
+            Get-Build; Ensure-Campaign
+            foreach ($b in @('1','2','N')) { for ($i=0; $i -lt 2; $i++) { Invoke-One 8 $b $i 0 } }
+        }
+        'Benchmark' {
+            Get-Build; if (-not $DryRun) { Ensure-Campaign }
+            foreach ($size in @(32,64,128)) { foreach ($b in @('1','2','N')) { Invoke-One $size $b 0 30 } }
+        }
+        'Pilot' {
+            Get-Build; if (-not $DryRun) { Ensure-Campaign }
+            $limit = if ($TimeLimitSeconds -gt 0) { $TimeLimitSeconds } else { [double]$settings.pilot_seconds }
+            if ($limit -gt 1800) { throw 'Pilot limit must be at most 1800 seconds.' }
+            Invoke-One $L 'N' 0 $limit $true
+        }
+        'Run' {
+            Get-Build; if (-not $DryRun) { Ensure-Campaign }
+            foreach ($b in $budgets) { for ($i=0; $i -lt $Runs; $i++) { Invoke-One $L $b $i $TimeLimitSeconds } }
+        }
+        'Status' {
+            if (-not (Test-Path -LiteralPath $root)) { Write-Host "No campaign yet: $root"; break }
+            foreach ($directory in @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Filter 'attempt=*')) {
+                $summaryPath = Join-Path $directory.FullName 'summary.json'
+                if (Test-Path -LiteralPath $summaryPath) {
+                    $s = Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
+                    [pscustomobject]@{attempt=$directory.FullName.Substring($root.Length+1); completed=(Test-Path -LiteralPath (Join-Path $directory.FullName '.complete')); reason=$s.termination_reason; p=$s.final_p; t=$s.t; accepted=$s.accepted_requests; wall_seconds=$s.wall_seconds}
+                } else {
+                    $progressPath = Join-Path $directory.FullName 'progress.csv'
+                    $last = if (Test-Path -LiteralPath $progressPath) { @(Import-Csv -LiteralPath $progressPath) | Select-Object -Last 1 } else { $null }
+                    [pscustomobject]@{attempt=$directory.FullName.Substring($root.Length+1); completed=$false; reason='RUNNING_OR_INTERRUPTED'; progress=$last}
+                }
+            }
+        }
+        'Validate' {
+            $report = Join-Path $root ('validation-' + $stamp + '.json')
+            $arguments = @((Join-Path $PSScriptRoot 'verify.py'),'--root',$root,'--L',"$L",'--budgets') + $budgets + @('--runs',"$Runs",'--report',$report)
+            if ($Deep) { $arguments += '--deep' }
+            Invoke-Checked $python $arguments
+        }
+        'Plot' {
+            $output = Join-Path $root ('figures-L' + $L + '-n' + $Runs + '-' + $stamp)
+            Invoke-Checked $python (@((Join-Path $PSScriptRoot 'plot.py'),'--root',$root,'--L',"$L",'--budgets') + $budgets + @('--runs',"$Runs",'--output',$output))
+        }
+    }
+} finally { Pop-Location }

@@ -1,0 +1,119 @@
+from gate import *
+from measure import *
+import concurrent.futures as cf
+def status(stage,**kw):
+ d=dict(time=stamp(),pid=os.getpid(),stage=stage,**mem(),**kw)
+ atomic(O/'status.json',d)
+ with (O/'events.jsonl').open('a') as f:print(json.dumps(d),file=f)
+def previous():
+ if (R/'status.json').exists():
+  t=js(R/'status.json')
+  assert t['stage'] not in ('blocked','paused'),t
+  if t['stage']!='complete':
+   assert alive(t['pid']),'edge37 inactive with unfinished status'
+   return t['stage']
+  assert t['total']==119000
+  if not (O/'prior37.json').exists():
+   crc(R/'final/Results.zip');crc(R/'final/DataCollapse_OLS.zip')
+   atomic(O/'prior37.json',t)
+ return None
+def wait():
+ v=js(V/'status.json');c=js(V/'complete.json')
+ assert v['stage']=='complete' and v['total']==56770 and c['added']==700
+ rec=V/'recovery01'
+ assert c['verified']==sha(rec/'verified.json') and v['errArchive']==sha(V/'run.err')
+ for job in ('verify','publish'):assert js(rec/(job+'.json'))['exit']==0
+ for path,h in js(rec/'verified.json')['files'].items():assert sha(V/'final'/path)==h
+ while previous():status('waiting for prior campaign');time.sleep(35)
+ guard()
+ assert js(V/'complete.json')['total']==56770 and len(js(V/'production.json'))==70 and (V/'final/REPORT.md').stat().st_size
+ for name in ['Figures22.zip','Results.zip']:crc(V/'final'/name)
+def room(l,n,cpu):
+ m=mem();peak={64:210,128:280,256:420,512:760,1024:1480}[l]
+ return m['diskGB']>12 and m['freeMB']>3600+peak and m['commitMB']>1650+peak and cpu<88 and not previous()
+def block(x):
+ l=int(x['L']);p=launch(l)
+ try:
+  for j in range(10):
+   path=runpath(x,j)
+   if path.exists():continue
+   if (O/'stop').exists() or previous() or mem()['commitMB']<1300 or mem()['diskGB']<10:return
+   d=calc(p,x,j);d['origin']='production';d['worker']=p.pid;d['finished']=stamp()
+   writefile(path,d)
+ finally:close(p)
+def stage(l,offset):
+ data=[x for x in plan if int(x['L'])==l];assert len(data)==100
+ complete=set();times=[];active={}
+ def scan():
+  for x in data:
+   for j in range(10):
+    p=runpath(x,j)
+    if p not in complete and p.exists():
+     y=readfile(p);assert y['run']==p.name.split('.')[0] and y['L']==l and y['origin']=='production' and len(y['cross'])==11
+     complete.add(p);times.append(y['seconds'])
+ scan()
+ limit=4 if l==1024 else 6
+ bm=F[10]/f'bench{l}.csv'
+ while not room(l,0,current_cpu()):status('waiting for resources',L=l);time.sleep(25)
+ if not bm.exists():
+  status('benchmark',L=l);bench(l,[500])
+ peak=max(float(x['heap']) for x in rows(bm))/1048576
+ limit=min(limit,max(1,int((mem()['freeMB']-3200)/max(180,peak*1.6))))
+ atomic(F[10]/f'workers{l}.json',dict(limit=limit,benchmarkHeapMB=peak,**mem()))
+ with cf.ThreadPoolExecutor(limit) as pool:
+  while len(complete)<1000 or active:
+   for f in list(active):
+    if f.done():f.result();active.pop(f)
+   scan();cpu=current_cpu()
+   if not active and (O/'stop').exists():status('paused',L=l,completed=offset+len(complete));sys.exit()
+   if len(active)<limit and room(l,len(active),cpu) and not (O/'stop').exists():
+    choices=[x for x in data if x not in active.values() and any(runpath(x,j) not in complete for j in range(10))]
+    if choices:
+     x=min(choices,key=lambda v:(sum(int(y['u'])==int(v['u']) for y in active.values()),v['id']))
+     active[pool.submit(block,x)]=x
+   speed=sum(times[-100:])/len(times[-100:]) if times else sum(float(x['seconds']) for x in rows(bm))/len(list(rows(bm)))
+   status('measuring',L=l,cpu=cpu,workers=len(active),active=[x['id'] for x in active.values()],sizeDone=len(complete),completed=offset+len(complete),total=5000,remaining=5000-offset-len(complete),percent=(offset+len(complete))/50,recentSeconds=speed,sizeETA=stamp(time.time()+speed*(1000-len(complete))/max(1,len(active))))
+   if active:cf.wait(active,timeout=3 if len(active)<limit else 20,return_when=cf.FIRST_COMPLETED)
+   elif len(complete)<1000:time.sleep(20)
+ assert len(complete)==1000
+def command(file,l):
+ while not room(256,0,current_cpu()):status('analysis resource wait',L=l);time.sleep(20)
+ checkpoint=F[10]/f'{file}-{l}.json'
+ if checkpoint.exists() and js(checkpoint)['exit']==0:return
+ for attempt in range(4):
+  status(file,L=l,attempt=attempt)
+  log=O/'recovery01'/f'{file}-{l}-{time.time_ns()}'
+  with open(str(log)+'.out','wb') as out,open(str(log)+'.err','wb') as err:
+   v=sp.run([sys.executable,'-B','-u','-X','utf8',O/file,str(l)],stdout=out,stderr=err,creationflags=sp.CREATE_NO_WINDOW)
+  result=dict(time=stamp(),exit=v.returncode,log=str(log))
+  atomic(Path(str(log)+'.json'),result)
+  if not v.returncode:
+   atomic(checkpoint,result);return
+  trace=Path(str(log)+'.err').read_text(encoding='utf8',errors='replace')
+  if 'PermissionError' not in trace or attempt==3:raise RuntimeError(trace)
+  time.sleep(2**attempt)
+def main38():
+ if (O/'complete.json').exists():return
+ wait()
+ for p,h in js(O/'seal-recovery01.json').items():assert sha(Path(p))==h,p
+ for i,l in enumerate(Lset):
+  mark=F[10]/f'done{l}.json'
+  if mark.exists():continue
+  stage(l,i*1000)
+  atomic(F[10]/f'measured{l}.json',dict(count=1000,time=stamp()))
+  command('analyse38.py',l);command('fig38.py',l)
+  if l==512:
+   command('release38.py',l);crc(O/'L512_Analysis.zip')
+  if l==512:crc(O/'Professor_L512.zip')
+  atomic(mark,dict(L=l,count=1000,time=stamp()))
+ command('final38.py',0)
+ for name in ['Professor_L512','AllSizes','Analysis','Report']:crc(O/(name+'.zip'))
+ atomic(O/'complete.json',dict(n=5000,time=stamp()))
+ status('complete',completed=5000,total=5000)
+if __name__=='__main__':
+ handle=lock('manager.lock')
+ try:
+  main38();atomic(O/'managerExit.json',dict(time=stamp(),exit=0))
+ except Exception:
+  atomic(O/'managerExit.json',dict(time=stamp(),exit=1,error=traceback.format_exc()))
+  status('blocked',error=traceback.format_exc());raise

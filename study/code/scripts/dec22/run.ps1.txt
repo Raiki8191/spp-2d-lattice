@@ -1,0 +1,9 @@
+param(
+ [Parameter(Mandatory=$true,Position=0)][ValidateSet('Start','Resume','Retry','Status','Stop','Verify','Analyze','Test','DryRun')][string]$Action,
+ [ValidateRange(1,6)][int]$Workers=6,
+ [ValidateSet('production','supplement')][string]$Campaign='production',
+ [ValidateSet('Full','First','Auto')][string]$History='Auto'
+)
+$ErrorActionPreference="Stop"
+python -B -u "$PSScriptRoot\launch.py" $Action -Workers $Workers -Campaign $Campaign -History $History
+if($LASTEXITCODE -ne 0){throw "dec22 launcher failed ($LASTEXITCODE)"}

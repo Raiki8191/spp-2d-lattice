@@ -1,0 +1,112 @@
+from audit import *
+import time,datetime as dt,threading,concurrent.futures as cf,shutil,msvcrt,traceback,ctypes
+import numpy as np,pandas as pd
+if not __debug__:raise RuntimeError()
+start=dt.datetime.fromisoformat('2026-12-27T22:43:59+09:00').timestamp()
+cut=start+21*3600
+def stamp(t):return dt.datetime.fromtimestamp(t).isoformat(timespec='seconds')
+def put(p,x):
+ tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(x,indent=2))
+ for i in range(100):
+    try:os.replace(tmp,p);return
+    except PermissionError:time.sleep(.05)
+ raise PermissionError(p)
+def mem():
+ a=(ctypes.c_ulonglong*8)();a[0]=64
+ assert ctypes.windll.kernel32.GlobalMemoryStatusEx(a)
+ return [a[2],a[4],shutil.disk_usage('.').free]
+raw=D/'raw';raw.mkdir(exist_ok=True)
+low=[3125,12500,50000,200000,800000,3200000]
+sizes=[64,128,256,512,1024]
+nw=[(l,10000000) for l in [128,512,2048,8192,32768,131072]]+[(100000,p) for p in [100000,300000,1000000,3000000,10000000]]+[(1000000,1000000)]
+def gen(count,nring):
+ for kind,pairs,num in [('SQ',[(l,p) for l in sizes for p in low],count),('NW',nw,nring)]:
+    for h in range(num):
+        for j,(l,p) in enumerate(pairs):
+            seed=278000000000000+1000000*(kind=='NW')+10000*j+10*h
+            yield (kind,l,p,seed,64)
+def key(j):return '%s_%04d_%09d_%d_%d'%j
+def dest(j):return raw/(key(j)+'.txt')
+def parse(p,j):
+ r=p.read_text().strip().split(',')
+ kind,l,u,s,k=j;n=l*l if kind=='SQ' else l
+ assert r[:4]==list(map(str,j[:4]))
+ N,m,M,K,h,b,e=map(int,r[4:11])
+ assert N==n and m==(2*n if kind=='SQ' else n+h) and K==min(k,M) and M<=n
+ a=np.fromstring(r[-1],dtype=np.int64,sep=' ')
+ assert a[0]==K and a.sum()==K*M and (a>0).all()
+ if kind=='SQ':
+    assert 0<=b<=h<=m and (np.isnan(float(r[11]))==(h==0))
+    if h==0:assert M==N and a@np.arange(len(a))*2==N*K*l
+ return [kind,l,u,s,k,N,m,M,h,b,e,float(r[11]),float(r[12]),float(r[13]),a@np.arange(len(a))/K/(M-1)],a/K
+cols='model L code seed K N edges M changed nonlocal endpoints nearest gen bfs ell'.split()
+cmd=['java','-Xmx1250m','-XX:+UseSerialGC','-cp',str(D)+';output/edge25/classes','spp.Watts']
+local=threading.local();procs=[]
+def run(j):
+ if (D/'stop').exists() or time.time()>cut-180:return None
+ p=dest(j)
+ if not p.exists():
+    if not hasattr(local,'p'):
+        local.p=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        procs.append(local.p)
+    w=local.p;tmp=p.with_suffix('.part'+str(os.getpid()))
+    print(*j,tmp,file=w.stdin,flush=True)
+    assert w.stdout.readline().strip()=='ok',j
+    parse(tmp,j);tmp.rename(p)
+ return parse(p,j)[0]
+def test():
+ assert json.loads((D/'validation.json').read_text())['runs']==98800
+ assert len(set(low+[0]))==7
+ assert [int(round(float(f'{p/1e9:.9f}')*1e9)) for p in low]==low
+ assert len(set(key(j) for j in gen(100,100)))==4200
+ subprocess.run(cmd+['test'],check=True)
+ for j in [('SQ',8,0,278000002000000,64),('NW',16,0,278000002000010,16)]:
+    x=run(j);a=parse(dest(j),j)[1];l=j[1]
+    if j[0]=='SQ':
+        assert np.array_equal(a[1:4],4*np.arange(1,4)) and np.all(a.cumsum()[:4]==1+2*np.arange(4)*np.arange(1,5))
+        assert x[-1]==4*64/63
+    else:assert list(a)==[1]+[2]*7+[1]
+ assert mem()[0]>7e9 and mem()[1]>6e9 and mem()[2]>4e9
+ put(D/'preflight.json',dict(start=stamp(start),cut=stamp(cut),deadline=stamp(start+86400),mem=mem(),tests='PASS',git=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()))
+def main(action):
+ status=D/'status.json'
+ if action=='Status':
+    x=json.loads(status.read_text())
+    if (D/'design.json').exists():
+        jobs=list(gen(**json.loads((D/'design.json').read_text())))
+        n=sum(dest(j).exists() for j in jobs)
+        if n!=x['completed']:
+            x.update(completed=n,planned=len(jobs),eta='pending refresh',source='complete files')
+    print(json.dumps(x,indent=2));return
+ if action=='Stop':(D/'stop').touch();return
+ lock=(D/'lock').open('a+b');msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+ if action=='Verify':
+    jobs=list(gen(**json.loads((D/'design.json').read_text())))
+    print('verified',sum(bool(parse(dest(j),j)) for j in jobs if dest(j).exists()),'planned',len(jobs));return
+ assert action in ['Pilot','Start','Resume'] and time.time()<cut-180
+ if action=='Resume' and (D/'stop').exists():(D/'stop').rename(D/('stop'+str(time.time_ns())))
+ pilot=action=='Pilot'
+ if pilot:test();design=dict(count=10,nring=0)
+ else:design=json.loads((D/'design.json').read_text())
+ jobs=list(gen(**design))
+ todo=[j for j in jobs if not dest(j).exists()]
+ t=time.time();n=len(jobs)-len(todo)
+ def statusline(stage):
+    cost=(time.time()-t)/max(1,n+len(todo)-len(jobs))
+    put(status,dict(pid=os.getpid(),stage=stage,completed=n,planned=len(jobs),time=stamp(time.time()),eta=stamp(time.time()+cost*(len(jobs)-n)),deadline=stamp(start+86400),mem=mem()))
+ statusline(action)
+ with cf.ThreadPoolExecutor(5) as pool:
+    for f in cf.as_completed([pool.submit(run,j) for j in todo]):
+        if f.result():n+=1;statusline(action)
+ for p in procs:p.stdin.close();p.wait()
+ if n<len(jobs):statusline('stopped');return
+ frame=pd.DataFrame([parse(dest(j),j)[0] for j in jobs],columns=cols)
+ frame.to_csv(D/('pilot.csv' if pilot else 'data.csv'),index=False)
+ if pilot:
+    put(D/'cost.json',dict(seconds=time.time()-t,n=n,bytes=sum(dest(j).stat().st_size for j in jobs)))
+ statusline('pilot_done' if pilot else 'verified')
+if __name__=='__main__':
+ try:main(sys.argv[1])
+ except Exception:
+    with (D/'errors.log').open('a') as f:traceback.print_exc(file=f)
+    raise

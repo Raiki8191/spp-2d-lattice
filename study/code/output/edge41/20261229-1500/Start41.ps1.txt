@@ -1,0 +1,16 @@
+$ErrorActionPreference='Stop'
+$dir=(Resolve-Path -LiteralPath $PSScriptRoot).Path
+if (Test-Path -LiteralPath "$dir\complete.json"){throw 'edge41 already completed.'}
+if (Test-Path -LiteralPath "$dir\state.json"){
+    $prev=Get-Content -LiteralPath "$dir\state.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+    if ($prev.stage -in @('blocked','error','failed','complete')) {throw 'Inspect edge41 state before any new attempt.'}
+}
+$active=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='java.exe'" |
+    Where-Object {$_.CommandLine -match '(?:^|[\s"\\/])wait41\.py(?:["\s]|$)|\bspp\.Distance41\b'})
+if($active.Count){throw 'edge41 already active.'}
+$exe=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$token=[DateTime]::Now.Ticks
+# Use the experiment's own working directory. Only the lightweight monitor is live until the upstream exit.
+$observer=Start-Process -FilePath $exe -ArgumentList '-B','-u','-X','utf8','wait41.py','--wait' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput "$dir\$token.out" -RedirectStandardError "$dir\$token.err" -PassThru
+if ($observer.WaitForExit(2500)){throw "Observer exited with $($observer.ExitCode). Inspect $dir\$token.err"}
+$observer | Select-Object Id,ProcessName,StartTime

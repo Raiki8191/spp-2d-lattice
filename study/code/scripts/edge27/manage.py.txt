@@ -1,0 +1,151 @@
+from reference import *
+from build import execute
+import msvcrt,traceback
+stop=D/'stop'
+status=D/'status.json'
+def update(**kw):
+ r=dict(time=stamp(time.time()),deadline=stamp(deadline),**kw)
+ atomic(status,r)
+ with (D/'events.jsonl').open('a') as f:print(json.dumps(r),file=f)
+def fingerprint():
+ files=[*S.glob('*.py'),*S.glob('*.java'),*S.glob('*.md'),*C.rglob('*.class'),*[D/x for x in ['Volume.java','inventory.csv','seeds.csv','plan.csv','budget.json','tests.txt','bench.csv','micro.csv','refs.csv']]]
+ return {**{str(p):digest(p) for p in files},'legacy':old.signature()}
+def guard():
+ assert json.loads((D/'frozen.json').read_text())==fingerprint()
+ assert time.time()<deadline-120
+def rates():
+ b=pd.read_csv(D/'bench.csv')
+ assert len(b)==12 and b.peak.max()<1.32e9
+ return {(r.L,round(r.q*10000)):10*(r.wall-r.A_BFS-r.gen)+r.A_BFS+r.gen for r in b.itertuples()}
+def verify():
+ js=new();n=0
+ for i,j in js.items():
+    if path(i).exists():read(path(i),j);n+=10
+ print('verified new',n,'pending',8000-n)
+def sim():
+ guard()
+ js=new();done={};active={};cost=rates()
+ for p in P.glob('*.part'):p.rename(D/'test'/(p.name+'.isolated'))
+ for i,j in js.items():
+    p=path(i)
+    if p.exists():
+        try:read(p,j)
+        except (AssertionError,zipfile.BadZipFile,ValueError,KeyError,IndexError):
+            p.rename(D/'test'/(i+uuid.uuid4().hex+'.invalid'));continue
+        done[i]=json.loads((P/(i+'.json')).read_text())
+ def estimate(i):
+    _,l,q,*_=js[i];u=round(q*10000)
+    xs=[d['wall'] for d in done.values() if d['L']==l and d['q']==q]
+    if xs:return float(np.mean(xs))
+    return cost.get((l,u),np.mean([v for (k,a),v in cost.items() if k==l]))
+ def eta(ids):
+    loads=[0.]*6
+    for i in ids:
+        if i in done:continue
+        loads[0]+=estimate(i);loads.sort()
+    return loads[-1]
+ target=200
+ def report(stage='running'):
+    ids=[i for i in js if js[i][1]==512 or int(i[-3:])*10<target]
+    update(stage=stage,pid=os.getpid(),completed=len(done)*10,planned=8000,target1024=target,active=list(active.values()),eta=stamp(time.time()+eta(ids)),**mem())
+ def work(i):
+    p=P/(i+uuid.uuid4().hex+'.part')
+    r=execute(js[i],p)
+    atomic(P/(i+'.json'),r)
+    p.rename(path(i))
+    return r
+ def batch(ids):
+    queue=[i for i in ids if i not in done]
+    with cf.ThreadPoolExecutor(6) as pool:
+        while queue or active:
+            while queue and len(active)<6 and not stop.exists():
+                i=queue[0]
+                if time.time()+1.25*estimate(i)+60>=end:queue.clear();break
+                if mem()['disk']<5e9:raise OSError('disk')
+                active[pool.submit(work,i)]=queue.pop(0)
+            report()
+            if not active:break
+            finished,_=cf.wait(active,timeout=290,return_when=cf.FIRST_COMPLETED)
+            for f in finished:
+                i=active.pop(f);done[i]=f.result();report()
+    return all(i in done for i in ids)
+ def select():
+    for g in range(20,0,-1):
+        if 1.25*eta([i for i in js if js[i][1]==512 or int(i[-3:])<g])+90<end-time.time():return 10*g
+    return 0
+ target=select()
+ if batch([i for i in js if js[i][1]<1024]):
+    # Equal rounds, with consecutive rounds pooled to avoid 19/6 tail losses.
+    for start,limit in [(0,10),(10,15),(15,20)]:
+        target=select()
+        high=min(limit,target//10)
+        if high<=start or stop.exists():break
+        ids=[i for i in js if js[i][1]==1024 and start<=int(i[-3:])<high]
+        if not batch(ids) or high<limit:break
+ report('stopped' if stop.exists() else 'simulation_end')
+ if not stop.exists() and time.time()<end-1000:
+    report('reference')
+    extras()
+def watch(mode,limit):
+ from ctypes import wintypes as wt
+ k=ctypes.WinDLL('kernel32',use_last_error=True)
+ k.CreateJobObjectW.restype=wt.HANDLE
+ job=k.CreateJobObjectW(None,None)
+ assert job
+ gate=D/('gate-'+uuid.uuid4().hex)
+ p=sp.Popen([sys.executable,'-B',S/'manage.py',mode,gate])
+ if not k.AssignProcessToJobObject(wt.HANDLE(job),wt.HANDLE(int(p._handle))):
+    p.kill();raise ctypes.WinError(ctypes.get_last_error())
+ gate.touch()
+ while p.poll() is None:
+    if time.time()>=limit:
+        assert k.TerminateJobObject(wt.HANDLE(job),12)
+        p.wait();break
+    try:p.wait(timeout=2)
+    except sp.TimeoutExpired:pass
+ k.CloseHandle(wt.HANDLE(job))
+ return p.returncode
+def launch(action):
+ lock=(D/'lock').open('a+b')
+ msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+ guard()
+ if action=='Start':assert not status.exists()
+ if stop.exists():stop.rename(D/('stop-'+uuid.uuid4().hex))
+ atomic(D/'watch.json',dict(pid=os.getpid(),start=stamp(time.time()),**mem()))
+ try:
+    if action!='Analyze' and time.time()<end:
+        rc=watch('simulate',end)
+        if rc not in (0,12):raise RuntimeError(rc)
+        if stop.exists():return
+    for p in P.glob('*.part'):p.rename(D/'test'/(p.name+'.isolated'))
+    guard()
+    n=10*len(list(P.glob('*.zip')))
+    update(stage='analysis',completed=n,pid=os.getpid())
+    rc=watch('finish',deadline-120)
+    if rc:raise RuntimeError(rc)
+    update(stage='complete' if n==8000 else 'partial',completed=n,unfinished=8000-n,results=json.loads((D/'results.json').read_text()))
+ except BaseException:
+    update(stage='error',completed=10*len(list(P.glob('*.zip'))),error=traceback.format_exc());raise
+if __name__=='__main__':
+ a=sys.argv[1]
+ if a in ('simulate','finish','selftest'):
+    for _ in range(200):
+        if Path(sys.argv[2]).exists():break
+        time.sleep(.1)
+    else:raise TimeoutError()
+    if a=='simulate':sim()
+    elif a=='finish':
+        from report import finish
+        finish()
+ elif a=='Status':
+    for p in (D/'watch.json',status):
+        if p.exists():print(p.read_text(encoding='utf8'))
+ elif a=='Stop':stop.touch()
+ elif a=='Verify':verify()
+ elif a=='Freeze':
+    assert not status.exists() and not watch('selftest',time.time()+30)
+    pd.DataFrame([[i,j[3],s] for i,j,s in design()],columns=['id','graph_seed','ref_base']).to_csv(D/'refs.csv',index=False)
+    print(mem(),rates())
+    atomic(D/'frozen.json',fingerprint())
+ elif a in ['Start','Resume','Analyze']:launch(a)
+ else:raise ValueError(a)

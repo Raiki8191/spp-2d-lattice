@@ -29,3 +29,25 @@ env/
 results/
 data/raw/
 data/processed/
+
+# Windows production data and temporary run state (root only).
+/output/
+/app/out/
+/scratch/
+*.part
+*.tmp.*
+*.bak
+*.lock.tmp
+*.jfr
+*.hprof
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+*.local.json
+**/credentials.json
+**/secrets.json
+.ipynb_checkpoints/
+/.codex/
+/study/*.partial

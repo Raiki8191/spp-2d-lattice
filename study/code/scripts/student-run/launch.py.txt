@@ -1,0 +1,149 @@
+"""Windows CLI for resumable, source-pinned method1 experiments."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import msvcrt
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+SOURCES = sorted((ROOT/"app/src/main/java/spp").glob("*.java")) + [HERE.parent/"method1/MethodOne.java", HERE/"StudentTrial.java"]
+FILES = ("events.csv","edges.bin","paths.bin")
+def digest(p):
+    with p.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+def save(p,data):
+    with p.open("x",encoding="utf8") as f:
+        json.dump(data,f,ensure_ascii=False,indent=2)
+
+def seed(key):
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8],"big",signed=True)
+
+def tasks(cfg):
+    base=json.dumps([cfg[k] for k in ("name","L","q","C","seed")])
+    for graph in range(cfg["graphs"]):
+        key=f"{base}/graph/{graph}"
+        for trial in range(cfg["trials"]):
+            yield dict(graph=graph,trial=trial,graph_seed=seed(key),pair_seed=seed(f"{key}/{trial}/pair"),path_seed=seed(f"{key}/{trial}/path"))
+
+def folder(t):
+    return f"g{t['graph']:05d}-r{t['trial']:05d}"
+
+def inspect(dir,cfg):
+    if dir.exists():
+        meta=json.loads((dir/"experiment.json").read_text(encoding="utf8"))
+        if meta["conditions"]!=cfg or meta["sources"]!=fingerprint:
+            raise ValueError(f"Conditions/code changed. Choose a new experiment name: {dir}")
+    pending=[]; seconds=[];sizes=[]
+    for t in tasks(cfg):
+        p=dir/folder(t)
+        if not p.exists():pending.append(t);continue
+        done=json.loads((p/"complete.json").read_text())
+        if done["trial"]!=t or done["sha256"]!={k:digest(p/k) for k in FILES}:raise ValueError(f"Damaged result: {p}")
+        seconds.append(done["seconds"]);sizes.append(sum((p/k).stat().st_size for k in FILES))
+    return pending,seconds,sizes
+
+def run(cfg,args,classes):
+    dir=args.output/cfg["name"]
+    pending,secs,sizes=inspect(dir,cfg)
+    n=cfg["L"]**2
+    # Fully archived paths: M edge IDs plus one 12-byte header per accepted path.
+    # At most M requests, plus 8M bytes of topology.
+    storage=(sum(sizes)/len(sizes) if sizes else 48*n+8192)*len(pending)
+    calibration=ROOT/"output/method1-97200-v1/resource-estimate.csv"
+    reference=None
+    if calibration.exists():
+        with calibration.open() as f:
+            refs=list(csv.DictReader(f))
+        if refs:
+            r=min(refs,key=lambda r:(abs(math.log(int(r["L"])/cfg["L"])),abs(float(r["q"])-cfg["q"])))
+            reference=.12+float(r["trial_seconds"])*(cfg["L"]/int(r["L"]))**3
+    rate=sum(secs)/len(secs) if secs else reference
+    def eta(count):
+        return f"{count*rate/max(1,min(args.workers,count)):.1f}s" if rate else "unmeasured"
+    total=len(pending)+len(secs)
+    print(cfg,"total",total,"new",len(pending),"reuse",len(secs),"workers",args.workers,
+          "estimated time",eta(len(pending)),"output MiB ~",round(storage/2**20,2),
+          "JVM heap cap GiB",2*min(args.workers,len(pending)),"destination",dir,flush=True)
+    if args.dry_run:return
+    if not dir.exists():
+        stage=dir.with_name(".init-"+uuid.uuid4().hex);stage.mkdir()
+        save(stage/"experiment.json",dict(conditions=cfg,sources=fingerprint,git=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),java=subprocess.run(["java","-version"],capture_output=True,text=True).stderr))
+        stage.rename(dir)
+    save(dir/f"command-{uuid.uuid4().hex}.json",dict(argv=sys.argv,cwd=str(Path.cwd()),started=datetime.now().astimezone().isoformat()))
+    active={};errors=0;started=time.monotonic();last=0;completed=len(secs);index=0
+    try:
+        while index<len(pending) or active:
+            while index<len(pending) and len(active)<args.workers:
+                t=pending[index];index+=1
+                tmp=dir/("partial-"+folder(t)+"-"+uuid.uuid4().hex);tmp.mkdir()
+                cmd=["java","-XX:ActiveProcessorCount=1","-XX:+UseSerialGC","-Xmx2g","-cp",str(classes),"spp.StudentTrial",*[str(v) for v in (cfg["L"],cfg["q"],cfg["C"],t["graph_seed"],t["pair_seed"],t["path_seed"],tmp)]]
+                with (tmp/"stderr.log").open("wb") as log:
+                    proc=subprocess.Popen(cmd,stderr=log,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                active[proc]=(tmp,t,time.monotonic())
+            for proc in list(active):
+                code=proc.poll()
+                if code is None:continue
+                tmp,t,begin=active.pop(proc)
+                if code:
+                    errors+=1;raise RuntimeError(f"errors={errors} Java exit {code}: {tmp}/stderr.log")
+                duration=time.monotonic()-begin
+                save(tmp/"complete.json",dict(trial=t,seconds=duration,sha256={k:digest(tmp/k) for k in FILES}))
+                tmp.rename(dir/folder(t));secs.append(duration);completed+=1;rate=sum(secs)/len(secs)
+            now=time.monotonic()
+            if now-last>=2 or completed==total:
+                remain=total-completed;dt=remain*(rate or 0)/max(1,min(args.workers,remain))
+                print(f"{cfg['name']} L={cfg['L']} q={cfg['q']} C={cfg['C']} {completed}/{total} remaining={remain} {100*completed/total:.1f}% elapsed={now-started:.0f}s ETA={eta(remain)} finish={datetime.now().astimezone()+timedelta(seconds=dt) if rate else 'unknown'} active={len(active)} errors={errors} {dir}",flush=True);last=now
+            if active:time.sleep(.1)
+    finally:
+        for p in active:
+            if p.poll() is None:p.terminate()
+        for p in active:p.wait()
+
+def main():
+    ap=argparse.ArgumentParser()
+    for k in ("L","graphs","trials","workers","seed"):ap.add_argument("--"+k,type=int)
+    for k in ("name","q","C","plan"):ap.add_argument("--"+k)
+    ap.add_argument("--output",type=Path,required=True);ap.add_argument("--dry-run",action="store_true")
+    args=ap.parse_args();args.output=args.output.resolve()
+    if args.workers<1:raise ValueError("workers must be positive")
+    if args.plan:
+        with open(args.plan,encoding="utf-8-sig",newline="") as f:rows=list(csv.DictReader(f))
+    else:rows=[vars(args)]
+    configs=[];names=set();streams=set();effective=set()
+    for r in rows:
+        name=r["name"];l=int(r["L"]);q=float(r["q"]);c=l*l if str(r["C"]).upper()=="N" else int(r["C"])
+        cfg=dict(name=name,L=l,q=q,C=c,graphs=int(r["graphs"]),trials=int(r["trials"]),seed=int(r["seed"]))
+        if not re.fullmatch(r"[\w-]+",name) or Path(name).is_reserved() or name.casefold() in names:raise ValueError("invalid/duplicate experiment name")
+        if l<3 or not 0<=q<=1 or min(c,cfg["graphs"],cfg["trials"])<1:raise ValueError(cfg)
+        names.add(name.casefold());configs.append(cfg)
+        for t in tasks(cfg):
+            keys=[t["pair_seed"],t["path_seed"]]+([t["graph_seed"]] if t["trial"]==0 else [])
+            masked=t["path_seed"]%2**48
+            if any(s in streams for s in keys) or len(set(keys))!=len(keys) or masked in effective:raise ValueError("seed collision")
+            streams.update(keys);effective.add(masked)
+    if not configs:raise ValueError("empty plan")
+    if args.dry_run:
+        for cfg in configs:run(cfg,args,None)
+        return
+    args.output.mkdir(parents=True,exist_ok=True)
+    with (args.output/".student-run.lock").open("a+b") as lock,tempfile.TemporaryDirectory() as tmp:
+        lock.seek(0);msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        for cfg in configs:inspect(args.output/cfg["name"],cfg)
+        subprocess.run(["javac","-encoding","UTF-8","-d",tmp,*map(str,SOURCES)],check=True)
+        for cfg in configs:run(cfg,args,Path(tmp))
+
+fingerprint={str(p.relative_to(ROOT)):digest(p) for p in [*SOURCES,Path(__file__)]}
+if __name__=="__main__":
+    try:main()
+    except KeyboardInterrupt:print("Interrupted; completed trials retained.");sys.exit(130)

@@ -1,0 +1,407 @@
+"""Windows launcher. Run only with an explicit action."""
+from pathlib import Path
+import argparse, concurrent.futures as cf, csv, hashlib, io, json, math, msvcrt
+import os, shutil, struct, subprocess as sp, sys, threading, time, uuid, zipfile, zlib
+from datetime import datetime
+
+HERE=Path(__file__).resolve().parent
+ROOT=HERE.parents[1]
+os.chdir(ROOT)
+from design import BASE,CONDITIONS,HEAP,PREFIX
+SCI=ROOT/'scripts/dec17'
+SUPPLEMENT=[('0.055',128),('0.05625',128),('0.01',1024),('0.04',1024)]
+MODE="Full"
+FIELDS="q L N M C graph_id run_id graph_seed spp_seed path_seed".split()
+def require(ok,msg):
+    if not ok: raise ValueError(str(msg))
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+DELAYS=(1,2,4,8,15,30,60)
+LOG_LOCK=threading.Lock()
+
+def save_event(base,x,operation,status,error,retries,waited,delay=0):
+    line=json.dumps(dict(time=datetime.now().astimezone().isoformat(),run_id=x.get("run_id"),
+                         graph_id=x.get("graph_id"),operation=operation,status=status,
+                         winerror=getattr(error,"winerror",None),error=str(error),
+                         retries=retries,waited_seconds=waited,next_delay_seconds=delay))
+    # A failure writing the diagnostic log must never repeat a successful rename.
+    with LOG_LOCK:
+        try:
+            with (base/"save-events.jsonl").open("a",encoding="utf8") as f:f.write(line+"\n")
+        except OSError:
+            print(line,file=sys.stderr,flush=True)
+
+def save_io(base,x,operation,fn):
+    """Only call with an idempotent filesystem operation. Never wrap Java."""
+    waited=0
+    last=None
+    for retry in range(len(DELAYS)+1):
+        try:
+            value=fn()
+        except Exception as exc:
+            if not isinstance(exc,OSError) or getattr(exc,"winerror",None) not in (5,32,33) or retry==len(DELAYS):
+                save_event(base,x,operation,"failed",exc,retry,waited)
+                raise
+            last=exc
+            delay=DELAYS[retry]
+            save_event(base,x,operation,"retry",exc,retry+1,waited,delay)
+            time.sleep(delay)
+            waited+=delay
+        else:
+            if retry:save_event(base,x,operation,"recovered",last,retry,waited)
+            return value
+
+def publish(base,x,src,dest,verify):
+    def move():
+        # Windows rename never replaces an existing target, including a race.
+        if not dest.exists():
+            try:src.rename(dest)
+            except FileExistsError:pass
+        return verify(dest)
+    return save_io(base,x,"publish "+str(dest),move)
+
+def stage(parent,key,marker):
+    d=parent/("pending-"+key)
+    if d.exists() and not (d/marker).exists():
+        # Interrupted before the computation was certified. Keep it for diagnosis.
+        d.rename(parent/uuid.uuid4().hex)
+    d.mkdir(exist_ok=True)
+    return d
+
+def write_marker(path,content):
+    if path.exists():
+        require(path.read_text()==content,path)
+        return
+    tmp=path.with_suffix("."+uuid.uuid4().hex+".part")
+    with tmp.open("x") as f:f.write(content)
+    tmp.rename(path)
+def plan(small=False,supplement=False):
+    conditions=[('0.07',6),('1.00',6)] if small else SUPPLEMENT if supplement else CONDITIONS
+    count=2 if small else 30 if supplement else 100
+    for r in range(2 if small else 10):
+        for g in range(count):
+            for i,(q,l) in enumerate(conditions):
+                gid=(0 if small else 231000 if supplement else 230000)+i*count+g
+                gs=PREFIX+(gid if small else gid-230000)*100+(8000000 if small else 0)
+                seed=gs+1+2*r
+                yield dict(zip(FIELDS,[q,l,l*l,2*l*l,l*l,gid,gid*10+r,gs,seed,seed+1]))
+def traced(x):return MODE=="Full" or x["run_id"]%10==0
+def prepare(base,small):
+    extra=base.name=='supplement'
+    rows=list(plan(small,extra))
+    p=base/"plan.csv"
+    if not p.exists():
+        require(not (base/'runs').exists(),"missing plan")
+        with p.open("x",newline="") as f:
+            w=csv.DictWriter(f,FIELDS);w.writeheader();w.writerows(rows)
+    with p.open(newline="") as f:
+        reader=csv.DictReader(f)
+        require(reader.fieldnames==FIELDS,"header")
+        for row in rows:require(next(reader)=={k:str(v) for k,v in row.items()},row)
+        require(next(reader,None) is None,p)
+    graphs={x["graph_seed"] for x in rows}
+    seeds=graphs.union(x["spp_seed"] for x in rows).union(x["path_seed"] for x in rows)
+    require(len(graphs)==(4 if small else 120 if extra else 1000) and len(seeds)==len(graphs)+2*len(rows)
+            and len({x["run_id"] for x in rows})==len(rows)==(8 if small else 1200 if extra else 10000),"plan")
+    files=sorted(Path("app/src/main/java/spp").glob("*.java"))+[Path("scripts/method1/MethodOne.java"),SCI/"ExactFinder.java",SCI/"Trial.java"]
+    sig=hashlib.sha256(''.join(map(sha,[p,HERE/'launch.py',HERE/'design.py',*files])).encode()).hexdigest()
+    marker=base/"fingerprint.txt"
+    if not marker.exists():
+        require(not (base/"runs").exists(),"missing fingerprint")
+        save_io(base,{},"fingerprint",lambda:write_marker(marker,sig))
+    require(marker.read_text()==sig,"plan/source fingerprint changed")
+    sp.run(["javac","-encoding","UTF-8","-d",base/"classes",*files],check=True)
+    print("plan",len(rows),"graphs",len(graphs),"distinct seeds",len(seeds),"sha256",sha(p),"free GiB",round(shutil.disk_usage(base).free/2**30,1),flush=True)
+    return rows
+
+def folder(base,x):return base/"runs"/str(x["graph_id"])
+def result(base,x):return folder(base,x)/f'{x["run_id"]}.zip'
+def invoke(base,d,x,*args):
+    with save_io(base,x,"open java.log",lambda:(d/"java.log").open("x")) as log:
+        sp.run(["java",HEAP,"-XX:ActiveProcessorCount=2","-cp",base/"classes","spp.Trial",str(x["L"]),d,*map(str,args)],stdout=log,stderr=sp.STDOUT,check=True)
+def graph(base,x,create):
+    parent=folder(base,x)
+    d=parent/"initial"
+    def inspect(path):
+        p=path/"graph.bin"
+        digest=sha(p)
+        require(p.stat().st_size==9*x["M"] and json.loads((path/"manifest.json").read_text())==
+                [x["graph_seed"],x["q"],digest,sha(path/"stats.csv")],path)
+        return p,digest
+    if not create or save_io(base,x,"check initial",d.exists):
+        return save_io(base,x,"verify initial",lambda:inspect(d))
+    save_io(base,x,"graph parent",lambda:parent.mkdir(parents=True,exist_ok=True))
+    tmp=save_io(base,x,"graph staging",lambda:stage(parent,"initial","manifest.json"))
+    manifest=tmp/"manifest.json"
+    if not save_io(base,x,"check graph manifest",manifest.exists):
+        invoke(base,tmp,x,x["graph_seed"],x["q"])
+        save_io(base,x,"graph manifest",lambda:write_marker(manifest,json.dumps(
+            [x["graph_seed"],x["q"],sha(tmp/"graph.bin"),sha(tmp/"stats.csv")])))
+    _,expected=save_io(base,x,"verify staged graph",lambda:inspect(tmp))
+    def verify(path):
+        p,digest=inspect(path)
+        require(digest==expected,"conflicting initial graph")
+        return p,digest
+    return publish(base,x,tmp,d,verify)
+
+def validate(z,x,digest):
+    require(json.loads(z.read("id.json"))==dict(x,graph_sha256=digest),x)
+    require(("paths.bin" in z.namelist())==traced(x),"trace mode")
+    row,=csv.DictReader(io.StringIO(z.read("stats.csv").decode()))
+    a={k:float(v) for k,v in row.items() if v!="NA"}
+    require(all(math.isfinite(v) for v in a.values()),x)
+    n,m=x["N"],x["M"]
+    if traced(x):
+        raw=z.read("paths.bin")
+        require(len(raw)==4*m+12*int(a["accepted"]),"trace length")
+    require(len(z.namelist())==5+int(traced(x)) and len(set(z.namelist()))==len(z.namelist()),"duplicate ZIP entry")
+    h=struct.unpack(">"+str(7*(x["L"]+1))+"i",z.read("hist.bin"))
+    curve=struct.unpack(">4097d",z.read("curve.bin"))
+    p=struct.unpack(">4097d",z.read("P.bin"))
+    require(p[0]==a["P_initial"] and p[-1]==1/n and all(u>=v for u,v in zip(p,p[1:])),x)
+    size=int(a["V0_size"])
+    require(1<=size<=a["G_before"] and a["V0_fraction"]==size/a["G_before"]
+            and a["paired_sources"]==(0 if size<2 else min(64,size)),x)
+    for name in ("ell_with","ell_without","R_length"):
+        require((row[name]=="NA")== (size<2),x)
+    if size>=2:
+        require(1<=a["ell_with"]<=a["ell_without"] and
+                abs(a["R_length"]-(1-a["ell_with"]/a["ell_without"]))<1e-12,x)
+    require(a["D_short_gcc"]==(a["G_before"]-a["G_short_gcc_removed"])/n
+            and 0<=a["D_short_gcc"]<=a["D_short"],x)
+    require(1<=a['accepted_index']<=a['accepted']<=m and 0<a['jump_path_length']<=a['max_path_length']<n
+            and a['G_initial']>=a['G_before']>a['G_after']>=1 and 0<=a['r_at_S_max']<=1
+            and a['S_max']>=max(a['S_before'],a['S_after']) and a['elapsed_time']>=0,x)
+    feasible=a["local_gcc_before"]>=a["short_gcc_before"]
+    require((row["D_lattice"]!="NA")==feasible,x)
+    if feasible:
+        require(a["P_after_random_lattice_removal"]==a["control_G"]/n and
+                a["D_lattice"]==(a["G_before"]-a["control_G"])/n and 0<=a["D_lattice"]<=a["P_before"],x)
+    require(min(h)>=0 and curve[0]==a["S_initial"] and curve[-1]==1
+            and all(0<=v<=a["S_max"] for v in curve),x)
+    width=x["L"]+1
+    require(all(h[2*width+i]-h[4*width+i]==h[6*width+i] for i in range(width)),x)
+    for j,tag in enumerate(["initial","before","after"]):
+        k=0 if not j else round(a["r_"+tag]*m)
+        G=a["G_"+tag]
+        require(1<=G<=n and a["P_"+tag]==G/n and a["local_"+tag]+a["short_"+tag]==m-k,x)
+        require(a["S_"+tag]==(0 if G==n else (a["sum2_"+tag]-G*G)/(n-G)),x)
+        for b,key in enumerate(["short_","short_gcc_"]):
+            i=(2*j+b)*(x["L"]+1)
+            require(sum(h[i:i+x["L"]+1])==a[key+tag],x)
+    require(sum(h[-x["L"]-1:])==a["short_jump"]==a["short_before"]-a["short_after"],x)
+    require(0<=a["r_before"]<a["r_after"]<=1 and 0<=a["D_short"]<=a["P_before"]
+        and abs(a["delta_P_max"]-a["P_before"]+a["P_after"])<1e-12
+        and abs((a["r_after"]-a["r_before"])*m-a["jump_path_length"])<1e-7
+        and a["jump_path_length"]==a["local_jump"]+a["short_jump"]
+        and a["D_short"]==(a["G_before"]-a["G_without"])/n
+        and a["ell_before_"+str(min(64,int(a["G_before"])))]>=1,x)
+    return row
+
+def execute(base,x,locks):
+    dest=result(base,x)
+    with locks[x["graph_id"]]:p,digest=graph(base,x,True)
+    def inspect(path):
+        with zipfile.ZipFile(path) as z:validate(z,x,digest)
+    if save_io(base,x,"check result",dest.exists):
+        return save_io(base,x,"verify existing result",lambda:inspect(dest))
+    tmp=save_io(base,x,"trial staging",lambda:stage(dest.parent,str(x["run_id"]),"ready.json"))
+    trace=traced(x)
+    names=["stats.csv","curve.bin","P.bin","hist.bin"]+(["paths.bin"] if trace else [])
+    identity=dict(x,graph_sha256=digest)
+    ready=tmp/"ready.json"
+    def metadata():
+        return dict(identity=identity,files={k:sha(tmp/k) for k in names})
+    if not save_io(base,x,"check staged result",ready.exists):
+        invoke(base,tmp,x,x["spp_seed"],p,64,trace,True)
+        save_io(base,x,"trial manifest",lambda:write_marker(ready,json.dumps(metadata())))
+    def package():
+        require(json.loads(ready.read_text())==metadata(),"staged result mismatch")
+        pack=tmp/(uuid.uuid4().hex+".part")
+        with zipfile.ZipFile(pack,"x",zipfile.ZIP_DEFLATED) as z:
+            z.writestr("id.json",json.dumps(identity))
+            for name in names:z.write(tmp/name,name)
+        inspect(pack)
+        return pack,sha(pack)
+    pack,expected=save_io(base,x,"package",package)
+    def verify(path):
+        inspect(path)
+        require(sha(path)==expected,"conflicting ZIP contents")
+    publish(base,x,pack,dest,verify)
+    # No cleanup until the final ZIP has been reopened and checked.
+    def cleanup():
+        if pack.exists():return
+        for name in ["ready.json",*names,"java.log"]:(tmp/name).unlink(missing_ok=True)
+        if not any(tmp.iterdir()):tmp.rmdir()
+    try:
+        save_io(base,x,"cleanup",cleanup)
+    except OSError as exc:
+        # The archive has already passed its final verification. Drain and stop.
+        return exc
+
+def scan(base,rows,repair=False,progress=False):
+    pending=[];hashes={}
+    known={result(base,x) for x in rows}
+    found=save_io(base,{},"scan directory",lambda:set((base/"runs").glob("*/*.zip")))
+    require(not found.difference(known),"unexpected archive")
+    total=len(rows)
+    clock=time.monotonic()
+    def emit(i):
+        msg=json.dumps(dict(state="verifying",updated=time.strftime("%Y-%m-%d %H:%M:%S"),
+            checked=i,completed=i-len(pending),total=total,eta_hours=round((total-i)*(time.monotonic()-clock)/max(i,1)/3600,3) if i else None))
+        def append():
+            with (base/"progress.log").open("a") as handle:handle.write(msg+"\n")
+        save_io(base,{},"verification progress",append)
+        if i%500==0 or i==total:print(msg,flush=True)
+    for i,x in enumerate(rows):
+        if progress and i%50==0:emit(i)
+        dest=result(base,x)
+        gid=x["graph_id"]
+        if gid not in hashes and save_io(base,x,"check initial",(dest.parent/"initial").exists):
+            hashes[gid]=graph(base,x,False)[1]
+        if not save_io(base,x,"check result",dest.exists):pending.append(x);continue
+        require(gid in hashes,dest)
+        try:
+            def check_zip():
+                with zipfile.ZipFile(dest) as z:validate(z,x,hashes[gid])
+            save_io(base,x,"scan ZIP",check_zip)
+        except (zipfile.BadZipFile,ValueError,KeyError,struct.error,EOFError,zlib.error) as e:
+            if not repair:raise
+            print("quarantine",dest,e,flush=True)
+            bad=dest.with_suffix("."+uuid.uuid4().hex+".bad")
+            save_io(base,x,"quarantine",lambda:dest.rename(bad))
+            pending.append(x)
+    if progress:emit(total)
+    return pending
+
+def campaign(base,rows,workers,repair=False):
+    todo=scan(base,rows,repair,progress=(base/'runs').exists())
+    if base.name in ("production","supplement"):space(base,rows,todo)
+    locks={x["graph_id"]:threading.Lock() for x in rows}
+    stop=base/"STOP"
+    start=time.time();done=0;active={};jobs=iter(todo)
+    failure=None
+    def report(state,context=None):
+        rate=done/max(.001,time.time()-start)
+        info=dict(state=state,updated=time.strftime("%Y-%m-%d %H:%M:%S"),completed=len(rows)-len(todo)+done,total=len(rows),
+                  active=list(active.values()),eta_hours=round((len(todo)-done)/rate/3600,2) if rate else None)
+        msg=json.dumps(info)
+        def append():
+            with (base/"progress.log").open("a") as f:f.write(msg+"\n")
+        save_io(base,context or {},"progress",append)
+        if done%20==0 or state!="running":print(msg,flush=True)
+    with cf.ThreadPoolExecutor(workers) as pool:
+        report("running")
+        while True:
+            while failure is None and len(active)<workers and not stop.exists():
+                x=next(jobs,None)
+                if x is None:break
+                require(shutil.disk_usage(base).free>2**30,"disk space")
+                active[pool.submit(execute,base,x,locks)]=x["run_id"]
+            if not active:break
+            finished=cf.wait(active,timeout=30,return_when=cf.FIRST_COMPLETED).done
+            run_id=None
+            for f in finished:
+                run_id=active.pop(f)
+                if f.exception():
+                    if failure is None:failure=f.exception()
+                else:
+                    done+=1
+                    if failure is None:failure=f.result()
+            report("draining" if failure else "running",{"run_id":run_id,"graph_id":run_id//10 if run_id is not None else None})
+    if failure is not None:
+        report("failed")
+        raise failure
+    if done==len(todo):
+        require(not scan(base,rows,progress=True),"incomplete")
+        report("verified")
+    else:report("paused")
+
+def space(base,rows,todo):
+    reserve=3*2**30
+    for x in todo:reserve+=100000+(6*x['M'] if traced(x) else 0)
+    reserve+=sum(9*x["M"] for x in rows if x["run_id"]%10==0 and not (folder(base,x)/"initial/graph.bin").exists())
+    print("required free GiB",round(reserve/2**30,1))
+    require(shutil.disk_usage(base).free>=reserve,"insufficient free space")
+
+def terminal(base,state,n):
+    with (base/'progress.log').open('a') as h:
+        h.write(json.dumps(dict(state=state,completed=n,updated=time.strftime("%Y-%m-%d %H:%M:%S")))+"\n")
+def main():
+    global MODE
+    parser=argparse.ArgumentParser()
+    parser.add_argument("action",choices=["DryRun","Start","Resume","Retry","Status","Stop","Verify","Test","Analyze"])
+    parser.add_argument("-Workers",type=int,default=6)
+    parser.add_argument("-Campaign",choices=["production","supplement"],default="production")
+    parser.add_argument("-History",choices=["Full","First","Auto"],default="Auto")
+    args=parser.parse_args()
+    action=args.action
+    small=action=="Test"
+    base=BASE/("validation-"+uuid.uuid4().hex if small else args.Campaign)
+    base.mkdir(parents=True,exist_ok=True)
+    stop=base/"STOP"
+    if action=="Stop":save_io(base,{},"request stop",stop.touch);print("Stop requested");return
+    if action=="Status":
+        log=base/"progress.log"
+        if log.exists():
+            with log.open("rb") as f:
+                f.seek(max(0,log.stat().st_size-4096));print(f.readlines()[-1].decode())
+        else:print("No production progress logged")
+        print("STOP",stop.exists());return
+    require(1<=args.Workers<=6,"workers")
+    with (base/"lock").open("a+b") as lock:
+        msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        policy=base/'history.txt'
+        MODE=policy.read_text().strip() if policy.exists() else "Full" if small or args.History=="Auto" else args.History
+        require(MODE in ("Full","First") and (small or args.History in ("Auto",MODE)),"history mode mismatch")
+        require(policy.exists() or not (base/'runs').exists(),"missing history decision")
+        rows=prepare(base,small)
+        if not small and action in ("Start","Resume","Retry"):
+            require(action=="Start" or policy.exists(),"use Start for the first launch")
+            if not policy.exists():
+                require(args.History!="Auto","choose -History Full or -History First on first launch")
+                require(not stop.exists() and not (base/"runs").exists(),"use Resume")
+                space(base,rows,rows)
+                write_marker(policy,MODE)
+        print("history",MODE,"trace count",sum(map(traced,rows)))
+        try:
+            if action in ("DryRun","Verify","Analyze"):
+                pending=scan(base,rows,progress=action!="DryRun")
+                print("verified",len(rows)-len(pending),"pending",len(pending),"workers",args.Workers)
+                if action=="DryRun":
+                    space(base,rows,pending)
+                    return
+                terminal(base,"paused" if pending else "verified",len(rows)-len(pending))
+                require(not pending,"unfinished")
+                if action=="Analyze":
+                    from summarize import summarize
+                    out=summarize(base,rows)
+                    from analysis import combined
+                    combined(out,base)
+                return
+            if action=="Start":
+                require(not (base/"runs").exists() and not stop.exists(),"use Resume")
+                space(base,rows,rows)
+            if small:
+                execute(base,rows[0],{0:threading.Lock()})
+                stop.touch();campaign(base,rows,2)
+                require(len(scan(base,rows))==7,"STOP")
+            if (small or action in ("Resume","Retry")) and stop.exists():
+                archived=base/("stop-"+uuid.uuid4().hex)
+                save_io(base,{},"archive STOP",lambda:stop.rename(archived))
+            campaign(base,rows,args.Workers,action=="Retry")
+            if small:
+                p=result(base,rows[0])
+                p.rename(p.with_suffix(".original"))
+                p.write_bytes(b"damaged test fixture")
+                campaign(base,rows,1,True)
+                with zipfile.ZipFile(p) as a,zipfile.ZipFile(p.with_suffix(".original")) as b:
+                    for k in ("paths.bin","curve.bin","P.bin","hist.bin"):require(a.read(k)==b.read(k),k)
+                from summarize import summarize
+                summarize(base,rows)
+        except BaseException:
+            if action!="DryRun":terminal(base,"failed",sum(result(base,x).exists() for x in rows))
+            raise
+if __name__=="__main__":main()
+

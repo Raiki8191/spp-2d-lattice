@@ -1,0 +1,7 @@
+﻿param(
+    [Parameter(Mandatory=$true,Position=0)][string]$Action,
+    [int]$Workers=3
+)
+$ErrorActionPreference = "Stop"
+python -u "$PSScriptRoot\launch.py" $Action -Workers $Workers
+if ($LASTEXITCODE -ne 0) { throw "dec17 launcher failed ($LASTEXITCODE)" }

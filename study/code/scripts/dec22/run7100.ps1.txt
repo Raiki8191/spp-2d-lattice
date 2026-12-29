@@ -1,0 +1,7 @@
+param(
+ [Parameter(Mandatory=$true,Position=0)][ValidateSet('Resume','Status','Stop','Retry','Verify','Analyze','DryRun')][string]$Action,
+ [ValidateRange(1,6)][int]$Workers=6
+)
+$ErrorActionPreference="Stop"
+python -B -u "$PSScriptRoot\reduced.py" $Action -Workers $Workers
+if($LASTEXITCODE -ne 0){throw "reduced launcher failed ($LASTEXITCODE)"}

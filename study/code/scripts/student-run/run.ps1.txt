@@ -1,0 +1,12 @@
+﻿param(
+ [int]$L=8,[double]$Q=0,[string]$C="N",[int]$Graphs=1,[int]$Trials=1,
+ [int]$Workers=1,[long]$Seed=1,[string]$Output="output/student-runs",
+ [string]$Name="demo",[string]$Plan,[switch]$DryRun
+)
+$ErrorActionPreference="Stop"
+$pyArgs=@("--workers",$Workers,"--output",$Output)
+if ($Plan) { $pyArgs+=@("--plan",$Plan) }
+else { $pyArgs+=@("--L",$L,"--q",$Q.ToString([cultureinfo]::InvariantCulture),"--C",$C,"--graphs",$Graphs,"--trials",$Trials,"--seed",$Seed,"--name",$Name) }
+if ($DryRun){$pyArgs+="--dry-run"}
+& python (Join-Path $PSScriptRoot "launch.py") @pyArgs
+exit $LASTEXITCODE

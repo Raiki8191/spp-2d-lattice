@@ -1,0 +1,13 @@
+$ErrorActionPreference='Stop'
+$root=(Resolve-Path -LiteralPath "$PSScriptRoot\..\..\..").Path
+if(Test-Path -LiteralPath "$PSScriptRoot\status.json"){
+ $s=Get-Content "$PSScriptRoot\status.json" -Raw | ConvertFrom-Json
+ if($s.stage -eq 'complete'){return}
+ if(Get-Process -Id $s.pid -ErrorAction SilentlyContinue){throw 'Manager running or PID reused'}
+ if($s.stage -eq 'blocked' -and $s.pid -ne 6156){throw 'Inspect blocked status before attempting recovery'}
+}
+$procs=Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='java.exe'" | Where-Object {$_.CommandLine -match 'edge38.*(run38|analyse38|fig38|final38)\.py|spp\.Distance38'}
+if($procs){throw 'Existing edge38 process'}
+if(Test-Path -LiteralPath "$PSScriptRoot\stop"){Rename-Item -LiteralPath "$PSScriptRoot\stop" -NewName ("stop."+[DateTime]::Now.Ticks)}
+$t=[DateTime]::Now.Ticks
+Start-Process -FilePath python -ArgumentList '-B','-u','-X','utf8',"$PSScriptRoot\run38.py" -WorkingDirectory $root -RedirectStandardOutput "$PSScriptRoot\$t.out" -RedirectStandardError "$PSScriptRoot\$t.err" -WindowStyle Hidden -PassThru

@@ -1,0 +1,159 @@
+"""Private execution after the wait40 proof. Import does not start computations."""
+import concurrent.futures as cf
+import csv, os, time, threading, sys, subprocess, statistics
+from pathlib import Path
+from datetime import datetime
+from wait40 import RUN, state, sample_resources, guard, other_busy, read, write, sha, require, stamp
+RAW=RUN/'production'
+LOG=RUN/'logs'
+MARK=RUN/'checkpoints'
+ORDER=[512,64,128,256,1024]
+PEAK={64:240,128:300,256:440,512:800,1024:1550}
+def iso(t):return datetime.fromtimestamp(t).astimezone().isoformat(timespec='seconds')
+def check_seal():
+    for name,digest in read(RUN/'seal40.json').items():
+        require(sha(RUN/name)==digest,('unexpected code or plan change',name))
+def admission(l,m):
+    return m['freeMB']>3600+PEAK[l] and m['commitMB']>1650+PEAK[l] and m['diskGB']>=12 and m['cpu']<88
+def early_pause(l):
+    while True:
+        m=sample_resources()
+        if admission(l,m) and not other_busy():return
+        state('waiting_for_capacity',L=l,**m)
+        time.sleep(24)
+def measure(l,plan,offset):
+    import measure40 as worker
+    tasks=[x for x in plan if int(x['L'])==l]
+    require(len(tasks)==30 and len({x['id'] for x in tasks})==30,(l,'blocks'))
+    lock=threading.Lock()
+    abort=threading.Event()
+    complete={};times=[];pids={}
+    def confirm(x,j,path):
+        d=worker.readfile(path)
+        require(d['origin']=='production' and d['run']==x['id']+'_'+str(j) and d['L']==l,path)
+        worker.check_record(d,x,j)
+        key=d['run']
+        proof=dict(run=key,L=l,u=d['u'],seconds=d['seconds'],sha256=sha(path),bytes=path.stat().st_size)
+        name='checkpoints/'+key+'.json'
+        if (RUN/name).exists():require(read(RUN/name)==proof,(key,'checkpoint changed'))
+        else:write(name,proof)
+        with lock:
+            require(key not in complete,key)
+            complete[key]=proof
+            times.append(d['seconds'])
+    for x in tasks:
+        guard()
+        for j in range(10):
+            key=x['id']+'_'+str(j)
+            path=RAW/(key+'.json.gz')
+            if path.exists():confirm(x,j,path)
+            else:require(not (MARK/(key+'.json')).exists(),('missing completed history',key))
+    if len(complete)==300:return
+    bench=MARK/f'benchmark{l}.json'
+    if not bench.exists():
+        early_pause(l)
+        state('benchmark',L=l,completed=offset+len(complete),total=1500,remaining=1500-offset-len(complete))
+        row=worker.bench(l)
+        write(bench.relative_to(RUN),row)
+    timing=read(bench)
+    speed=float(timing['seconds'])
+    require(speed>0,l)
+    lim=4 if l==1024 else 6
+    peak=max(PEAK[l],int(float(timing['heap'])/1048576*1.7))
+    def block(x):
+        p=worker.launch(l)
+        try:
+            with lock:pids[x['id']]=p.pid
+            for j in range(10):
+                path=RAW/(x['id']+'_'+str(j)+'.json.gz')
+                if path.exists():
+                    with lock:require(path.name[:-8] in complete,path)
+                    continue
+                if abort.is_set():return
+                if j:
+                    m=sample_resources()
+                    if m['diskGB']<11 or m['commitMB']<1350 or m['freeMB']<3200 or m['cpu']>=90 or other_busy():return
+                d=worker.calc(p,x,j)
+                d.update(origin='production',worker=p.pid,finished=stamp())
+                worker.check_record(d,x,j)
+                require(not path.exists(),path)
+                worker.writefile(path,d)
+                confirm(x,j,path)
+        except BaseException:
+            abort.set()
+            raise
+        finally:
+            with lock:pids.pop(x['id'],None)
+            worker.close(p)
+    active={}
+    with cf.ThreadPoolExecutor(max_workers=lim) as pool:
+        try:
+            while active or len(complete)<300:
+                for x,f in list(active.items()):
+                    if f.done():f.result();del active[x]
+                if not active and len(complete)==300:break
+                m=sample_resources()
+                busy=other_busy()
+                if (not abort.is_set() and not busy and len(active)<lim and admission(l,m)
+                    and m['commitMB']>1650+peak and m['freeMB']>3600+peak):
+                    with lock:
+                        choices=[x for x in tasks if x['id'] not in active and
+                                 any(x['id']+'_'+str(j) not in complete for j in range(10))]
+                    if choices:
+                        x=min(choices,key=lambda x:(sum(i.split('q')[-1].split('_')[0]==x['id'].split('q')[-1].split('_')[0] for i in active),x['id']))
+                        active[x['id']]=pool.submit(block,x)
+                with lock:
+                    n=len(complete);live=dict(pids)
+                    avg=statistics.fmean(times[-80:]) if times else speed
+                done=offset+n
+                state('measuring' if active else 'resource_wait',L=l,active=live,workers=len(live),
+                      sizeDone=n,sizeRemaining=300-n,completed=done,remaining=1500-done,
+                      total=1500,percent=round(done/15,3),recentSeconds=avg,otherProduction=busy,
+                      sizeETA=iso(time.time()+avg*(300-n)/len(active)) if active else None,**m)
+                if active:cf.wait(list(active.values()),timeout=3 if len(active)<lim else 16,return_when=cf.FIRST_COMPLETED)
+                elif n<300:time.sleep(20)
+        except BaseException:
+            abort.set()
+            raise
+    require(len(complete)==300 and not abort.is_set(),('incomplete',l))
+    write(f'checkpoints/measured{l}.json',dict(L=l,count=len(complete),time=stamp()))
+def command(phase,l,completed):
+    guard()
+    state(phase,L=l,completed=completed,total=1500,remaining=1500-completed,percent=completed/15)
+    token=f'{phase}-{l}-{time.time_ns()}'
+    base=LOG/token
+    cmd=[sys.executable,'-B','-u','-X','utf8',str(RUN/'release40.py'),phase,str(l),str(os.getpid())]
+    with base.with_suffix('.out').open('xb') as out,base.with_suffix('.err').open('xb') as err:
+        child=subprocess.Popen(cmd,stdout=out,stderr=err,creationflags=subprocess.CREATE_NO_WINDOW|subprocess.IDLE_PRIORITY_CLASS,cwd=RUN)
+        while True:
+            try:code=child.wait(timeout=30);break
+            except subprocess.TimeoutExpired:
+                state(phase,L=l,child=child.pid,log=token,completed=completed,total=1500,remaining=1500-completed,**sample_resources())
+    rc=dict(exit=code,time=stamp(),log=token)
+    write('logs/'+token+'.json',rc)
+    require(code==0,(phase,code,base.with_suffix('.err').read_text('utf8',errors='replace')[-3500:]))
+    write(f'checkpoints/{phase}-{l}.json',rc)
+def run():
+    from source40 import verify_sources
+    require(read(RUN/'proof40.json')['verified'],'release')
+    check_seal()
+    for directory in [LOG,MARK,RAW,RUN/'data',RUN/'figures']:directory.mkdir(exist_ok=True)
+    state('source_crc')
+    plan=verify_sources()
+    expected={x['id']+'_'+str(j)+'.json.gz' for x in plan for j in range(10)}
+    require(len(plan)==150 and len(expected)==1500,'invalid cohort')
+    require(all(p.name in expected for p in RAW.glob('*.json.gz')),'unknown file')
+    for i,l in enumerate(ORDER):
+        check_seal()
+        measure(l,plan,300*i)
+        done=(i+1)*300
+        if not (MARK/f'analysed{l}.json').exists():
+            command('table',l,done)
+        for path,digest in read(MARK/f'analysed{l}.json')['files'].items():
+            require(sha(RUN/path)==digest,path)
+        if l==512:
+            if not (MARK/'early.json').exists():command('early',l,done)
+            require(sha(RUN/'Professor_L512_fineQ.zip')==read(MARK/'early.json')['archive'],'early release')
+    require({p.name for p in RAW.glob('*.json.gz')}==expected,'raw set')
+    check_seal()
+    command('final',0,1500)

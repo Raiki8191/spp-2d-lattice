@@ -1,0 +1,14 @@
+param([Parameter(Mandatory=$true)][ValidateSet('DryRun','Test','Benchmark','Start','Status','Stop','Resume','Verify','Analyze')][string]$Action)
+$ErrorActionPreference='Stop'
+$root=(Resolve-Path "$PSScriptRoot/../..").Path
+Push-Location $root
+try {
+    if ($Action -in 'Start','Resume') {
+        $stamp=Get-Date -Format 'yyyyMMddHHmmssfff'
+        $p=Start-Process -FilePath (Get-Command python.exe).Source -ArgumentList @('-u','scripts/edge25/run.py',$Action) -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput "output/edge25/stdout-$stamp.log" -RedirectStandardError "output/edge25/stderr-$stamp.log"
+        Write-Output "runner PID $($p.Id)"
+    } else {
+        python -u scripts/edge25/run.py $Action
+        if ($LASTEXITCODE -ne 0) {throw "edge25 $Action failed"}
+    }
+} finally {Pop-Location}

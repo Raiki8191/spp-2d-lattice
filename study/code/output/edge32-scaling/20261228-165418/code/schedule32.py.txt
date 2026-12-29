@@ -1,0 +1,69 @@
+import os,ctypes,json,time,msvcrt,threading,contextlib,datetime as dt
+from pathlib import Path
+O=Path(__file__).resolve().parents[1];A=O.parents[1]/'edge31-audit/20261228-163154'
+early=os.getenv('EDGE32_TRAIN_ONLY')=='yes'
+k=ctypes.windll.kernel32
+def progress():
+ for i in range(15):
+    try:return json.loads((A/'progress.json').read_text())
+    except (PermissionError,FileNotFoundError,json.JSONDecodeError):time.sleep(.2)
+ raise RuntimeError('edge31 progress inaccessible')
+def emit(name,m):
+ p=O/name;t=p.with_suffix('.writing')
+ t.write_text(json.dumps(dict(time=time.strftime('%F %T'),pid=os.getpid(),**m),indent=2),encoding='utf8');os.replace(t,p)
+@contextlib.contextmanager
+def exclusive(path):
+ with open(path,'a+b') as f:
+    while True:
+        try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1);break
+        except OSError:time.sleep(10)
+    yield
+def cpu():
+ a,b,c=[ctypes.c_ulonglong() for _ in range(3)]
+ assert k.GetSystemTimes(ctypes.byref(a),ctypes.byref(b),ctypes.byref(c))
+ return a.value,b.value+c.value
+prev=cpu();mx=threading.Lock()
+def measure():
+ global prev
+ with mx:
+    a=(ctypes.c_ulonglong*8)();a[0]=64;assert k.GlobalMemoryStatusEx(a)
+    p=progress();now=cpu()
+    busy=100*(1-(now[0]-prev[0])/max(1,now[1]-prev[1]))
+    prev=now
+    return dict(stage=p['stage'],done=p['done'],active=len(p['workers']),cpu=round(max(0,min(100,busy)),1),freeMiB=a[2]>>20,commitMiB=a[4]>>20)
+def monitor():
+ while True:
+    time.sleep(15)
+    try:
+        m=measure()
+        with (O/'resources.jsonl').open('a') as f:print(json.dumps(dict(time=time.strftime('%F %T'),**m)),file=f)
+    except OSError:continue
+def throttle(initial=False):
+ if not early:return
+ while True:
+    m=measure()
+    if m['active']<6 and m['cpu']<92 and m['freeMiB']>2200 and m['commitMiB']>(910 if initial else 540):return
+    emit('early_status.json',dict(step='resource_wait',**m));time.sleep(5 if initial else 10)
+def eta(p):
+ # Active worker seconds per history; estimates update after enough observed blocks.
+ from datetime import datetime,timedelta
+ now=datetime.now();transition=datetime(2026,12,28,18,57)
+ history=[json.loads(x) for x in (A/'monitor.jsonl').read_text().splitlines() if x.endswith('}')]
+ def cost(l,fallback):
+    a=[r for r in history if r['stage']=='replay '+str(l)]
+    if not a or a[-1]['done']-a[0]['done']<({256:300,512:300,1024:140}[l]):return fallback
+    return sum(max(0,y['elapsed']-x['elapsed'])*len(x['workers']) for x,y in zip(a,a[1:]))/(a[-1]['done']-a[0]['done'])
+ s256=cost(256,.75);s512=cost(512,6.6);s1024=cost(1024,56.5)
+ dates={}
+ for scenario,w5,w10,first in [('fast',6,6,2),('central',5,4,1),('limited',4,3,1)]:
+    end=now+timedelta(seconds=max(14000-p['done'],0)*s256/max(1,len(p['workers'])))
+    remaining=min(7000,max(0,21000-p['done']))*s512
+    first=len(p['workers']) if p['stage']=='replay 512' and p['workers'] else first
+    lead=min(max(0,(transition-end).total_seconds()),remaining/first)
+    if p['stage']=='replay 512' and now>transition:w5=max(1,len(p['workers']))
+    e5=end+timedelta(seconds=lead+(remaining-lead*first)/w5)
+    if p['stage']=='replay 1024' and now>transition:w10=max(1,len(p['workers']))
+    e10=e5+timedelta(seconds=min(1400,p['pending'])*s1024/w10)
+    dates[scenario]=dict(workers=[w5,w10],until256=str(end)[:16] if p['done']<14000 else 'done',until512=str(e5)[:16] if p['done']<21000 else 'done',until1024=str(e10)[:16],earlyEstimate=str(e5+timedelta(minutes=30))[:16] if p['done']<21000 else 'see early_status',finalEstimate=str(e10+timedelta(minutes=10))[:16])
+ emit('eta.json',dict(done=p['done'],workerSeconds=[s256,s512,s1024],scenarios=dates))
+

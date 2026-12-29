@@ -1,0 +1,67 @@
+from base29 import *
+import concurrent.futures as cf,msvcrt,traceback
+status=R/'logs/status.json'; stop=R/'logs/stop'
+jobs={j[0]:j for j in plan29()}
+def watch(pid):
+ handle=ctypes.windll.kernel32.OpenProcess(0x100000,False,pid)
+ assert handle
+ while ctypes.windll.kernel32.WaitForSingleObject(handle,5000)==258:
+    if time.time()>deadline-2700:(R/'logs/cut').touch()
+    if time.time()>deadline-60:
+        sp.run(['taskkill','/PID',str(pid),'/T','/F']);break
+def run(action):
+ lock=(R/'logs/lock').open('a+b');msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+ assert (H/'passed.json').exists() and len(pd.read_csv(H/'bench.csv'))==35
+ assert [*pd.read_csv(R/'config/plan.csv').id]==list(jobs)
+ done={};active={};start=time.time()
+ for p in F.glob('*.zip'):
+    i=p.stem;read(p,jobs[i]);done[i]=json.loads(p.with_suffix('.json').read_text())
+ if action=='Verify':
+    for row in pd.read_csv(H/'old.csv').itertuples():assert digest(path(row.id))==row.sha256
+    print('checked',10*len(done),'new, pending against ceiling',10*(len(jobs)-len(done)));return
+ assert time.time()<deadline-120
+ pid=os.getpid()
+ w=sp.Popen([sys.executable,'-B',__file__,'Watch',str(pid)],creationflags=sp.CREATE_NO_WINDOW)
+ if stop.exists():stop.rename(stop.with_name('stop'+uuid.uuid4().hex))
+ initial=len(done);workers=max(1,min(6,int((mem()['commitFree']-700e6)//1.16e9)))
+ java[1]='-Xmx1080m'
+ costs={1024:720,512:85,256:14,128:3,64:1,32:.6}
+ def report(stage,error=0):
+    now=time.time();counts=Counter((x['L'],x['q']) for x in done.values())
+    rates=defaultdict(list)
+    for x in done.values():rates[x['L']].append(x['wall'])
+    est={l:np.mean(rates[l]) if rates[l] else costs[l] for l in targets}
+    left=Counter(j[1] for i,j in jobs.items() if i not in done)
+    eta=min(deadline-2700,now+sum(est[l]*n for l,n in left.items())/workers)
+    m=mem()
+    atomic(status,dict(stage=stage,start=stamp(t0),now=stamp(now),deadline=stamp(deadline),pid=pid,watch=w.pid,workers=workers,active=list(active.values()),planned=len(jobs)*10,completed=len(done)*10,remaining_vs_plan=10*(len(jobs)-len(done)),counts={f'{l}:{u/10000}':counts[l,u/10000]*10 for l in targets for u in U},elapsed=now-t0,hist_s=(len(done)-initial)*10/max(now-start,.01),eta_sim=stamp(eta if stage=='running' else now),errors=error,raw_bytes=sum(x['bytes'] for x in done.values()),used=m['physical']-m['free'],**m))
+ def work(i):
+    p=F/(i+uuid.uuid4().hex+'.part')
+    x=execute(jobs[i],p)
+    atomic(F/(i+'.json'),x);p.rename(locate(i));return x
+ try:
+    if action in ['Start','Resume']:
+        todo=[i for i in jobs if i not in done]
+        with cf.ThreadPoolExecutor(workers) as pool:
+            while todo or active:
+                while todo and len(active)<workers and not stop.exists() and not (R/'logs/cut').exists():
+                    i=todo[0];l=jobs[i][1]
+                    if time.time()+max(60,costs[l]*1.7)>deadline-2640:todo.clear();break
+                    if active and mem()['commitFree']<1.45e9:break
+                    todo.pop(0);active[pool.submit(work,i)]=i
+                report('running')
+                if not active:break
+                for f in cf.wait(active,timeout=15,return_when=cf.FIRST_COMPLETED).done:
+                    i=active.pop(f);done[i]=f.result()
+        if stop.exists():report('paused');return
+    report('analysis')
+    sp.run([sys.executable,'-B','scripts/edge29/analyze.py'],check=True)
+    report('complete')
+ except Exception:
+    report('failed',1);raise
+if __name__=='__main__':
+ a=sys.argv[1]
+ if a=='Watch':watch(int(sys.argv[2]))
+ elif a=='Status':print(status.read_text())
+ elif a=='Stop':stop.touch()
+ elif a in ['Resume','Start','Analyze','Verify']:run(a)
