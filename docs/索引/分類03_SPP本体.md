@@ -1,11 +1,11 @@
 # SPP本体
 [学習の入口へ](../01_ファイル一覧と役割.md)
 
-同じ実験のファイルをまとめた。分類は主な読みどころで、入力・出力は工程の単位。関連名はコード中のファイル名の例で、読み込み側も含む。参照は import、型名、スクリプト名の静的な候補を最大4件示す。— はこの範囲で特定できない場合。実行されたことの証明には使わない。
+フォルダ別に、代表的な処理と入出力を示す。「読書き例」は入力・出力の両方を含む。右端は import、型名、スクリプト名に基づく参照候補を最大4件ずつ掲載。— は特定できない場合。運用ファイルは読み物として使用し、実行状態は別途ログで確認する。
 
 
 ## scripts/dec17
 
 | ファイル・言語 | 実験・用途・優先度 | 役割 / クラス / 主な処理 | 入力 → 出力・関連ファイル | 参照元 → 参照先の候補 |
 |---|---|---|---|---|
-| [Trial.java](../../study/code/scripts/dec17/Trial.java) Java | dec17 / 本番・関連 / 最重要 | 削除順・要求境界・逆順UF / Trial、UF / simulate、UF.root、UF.add、UF.S、observe | グラフと乱数 → 経路の削除順と要求境界 / 関連 stats.csv、graph.bin、paths.bin | Audit.java、Check.java、Check27.java、Check38.java → ExactFinder.java、MethodOne.java、SimpleGraph.java |
+| [Trial.java](../../study/code/scripts/dec17/Trial.java) Java | dec17 / 本番・関連 / 最重要 | SPPの経路を削除し、要求境界と逆順の成分を扱う / Trial、UF / simulate、UF.root、UF.add、UF.S、state | 初期辺・要求用seed → order・ends・UFの成分量 | edge25/Edge.java、edge36/Measure36.java、edge27/Volume.java、Check.java → method1/MethodOne.java、ExactFinder.java、共通/SimpleGraph.java |

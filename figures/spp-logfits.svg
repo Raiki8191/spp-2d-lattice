@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="358" viewBox="0 0 800 358" role="img" aria-labelledby="title">
+<title id="title">edge32のq=0.06。横軸をln Nに取ったとき、平均Pの対数は減り、平均Sの対数は増える。</title>
+<rect width="800" height="358" fill="white"/>
+<g font-family="Yu Gothic, Meiryo, sans-serif" text-anchor="middle" fill="#133152" font-size="18">
+<text x="400" y="27" font-size="22" font-weight="bold">q = 0.06　　4 サイズの平均値と OLS 直線</text>
+<g transform="translate(0,0)">
+ <text x="210" y="64" font-size="21" font-weight="bold">ln ⟨P⁻⟩　傾き −0.05286</text>
+ <path d="M69 274 h300" stroke="#dbe3e7" /><text x="60" y="280" text-anchor="end">-0.95</text>
+<path d="M69 214 h300" stroke="#dbe3e7" /><text x="60" y="220" text-anchor="end">-0.85</text>
+<path d="M69 154.00000000000003 h300" stroke="#dbe3e7" /><text x="60" y="160.00000000000003" text-anchor="end">-0.75</text>
+<path d="M69 94.00000000000003 h300" stroke="#dbe3e7" /><text x="60" y="100.00000000000003" text-anchor="end">-0.65</text>
+ <path d="M69 82 V280 H369" stroke="#15375a" stroke-width="2" fill="none"/>
+ <path d="M76 119.91331770179701 L358 251.82236945506327" stroke="#127780" stroke-width="3"/>
+ <circle cx="76" cy="118.08490128419814" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="76" y="307">8.32</text>
+<circle cx="170" cy="168.61121795517246" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="170" y="307">9.70</text>
+<circle cx="264" cy="203.88156919486804" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="264" y="307">11.09</text>
+<circle cx="358" cy="252.8936858794818" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="358" y="307">12.48</text>
+ <text x="210" y="341" font-size="20">ln N</text></g><g transform="translate(397,0)">
+ <text x="210" y="64" font-size="21" font-weight="bold">ln ⟨S⁻⟩　傾き +0.88778</text>
+ <path d="M69 280 h300" stroke="#dbe3e7" /><text x="60" y="286" text-anchor="end">4</text>
+<path d="M69 237 h300" stroke="#dbe3e7" /><text x="60" y="243" text-anchor="end">5</text>
+<path d="M69 194 h300" stroke="#dbe3e7" /><text x="60" y="200" text-anchor="end">6</text>
+<path d="M69 151 h300" stroke="#dbe3e7" /><text x="60" y="157" text-anchor="end">7</text>
+<path d="M69 108 h300" stroke="#dbe3e7" /><text x="60" y="114" text-anchor="end">8</text>
+ <path d="M69 82 V280 H369" stroke="#15375a" stroke-width="2" fill="none"/>
+ <path d="M76 270.1615985770131 L358 111.39856383306204" stroke="#127780" stroke-width="3"/>
+ <circle cx="76" cy="271.00685865669254" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="76" y="307">8.32</text>
+<circle cx="170" cy="215.8547157219204" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="170" y="307">9.70</text>
+<circle cx="264" cy="164.5555377181155" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="264" y="307">11.09</text>
+<circle cx="358" cy="111.70321272342179" r="6.4" fill="#c54e25" stroke="white" stroke-width="1.5"/><text x="358" y="307">12.48</text>
+ <text x="210" y="341" font-size="20">ln N</text></g>
+</g></svg>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="362" viewBox="0 0 800 362" role="img" aria-labelledby="title">
+<title id="title">Aは1,2,2,4、Bは1,3,4,4。2以上3未満の地点で経験分布関数の差は0.5</title>
+<rect width="800" height="362" fill="white"/>
+<g font-family="Yu Gothic, Meiryo, sans-serif" font-size="19" fill="#183457">
+<text x="42" y="32" font-weight="bold">F(x)</text>
+<path d="M142 25 H186" stroke="#007069" stroke-width="4"/>
+<text x="199" y="32">A　1, 2, 2, 4</text>
+<path d="M412 25 H456" stroke="#ab431a" stroke-width="4" stroke-dasharray="8 4"/>
+<text x="469" y="32">B　1, 3, 4, 4</text>
+<rect x="370" y="115" width="145" height="110" fill="#def1fa"/>
+<path d="M80 280 H736" stroke="#d2dce6"/><text x="68" y="287" text-anchor="end">0</text><text x="80" y="310" text-anchor="middle">0</text>
+<path d="M80 225 H736" stroke="#d2dce6"/><text x="68" y="232" text-anchor="end">0.25</text><text x="225" y="310" text-anchor="middle">1</text>
+<path d="M80 170 H736" stroke="#d2dce6"/><text x="68" y="177" text-anchor="end">0.5</text><text x="370" y="310" text-anchor="middle">2</text>
+<path d="M80 115 H736" stroke="#d2dce6"/><text x="68" y="122" text-anchor="end">0.75</text><text x="515" y="310" text-anchor="middle">3</text>
+<path d="M80 60 H736" stroke="#d2dce6"/><text x="68" y="67" text-anchor="end">1</text><text x="660" y="310" text-anchor="middle">4</text>
+<path d="M80 60 V280 H736" fill="none" stroke="#152f50" stroke-width="2"/>
+<path d="M80 280 H225 V225 H370 V115 H660 V60 H736" fill="none" stroke="#007069" stroke-width="5"/>
+<path d="M80 280 H225 V225 H515 V170 H660 V60 H736" fill="none" stroke="#ab431a" stroke-width="4" stroke-dasharray="8 4"/>
+<path d="M440 121 V219 M432 129 L440 121 L448 129 M432 211 L440 219 L448 211" stroke="#143751" stroke-width="2.5" fill="none"/>
+<rect x="378" y="151" width="128" height="38" rx="5" fill="white"/>
+<text x="442" y="177" font-weight="bold" text-anchor="middle">KS = 0.50</text>
+<text x="400" y="348" text-anchor="middle">変換後の観測値 x</text>
+</g></svg>

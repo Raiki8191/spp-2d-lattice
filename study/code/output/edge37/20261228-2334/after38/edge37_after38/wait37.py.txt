@@ -1,0 +1,92 @@
+"""Local orchestration. Requires site-specific probe, preparation, worker, analysis and verification scripts.
+Start in the project root. Only Python stdlib. No shell parsing of commands."""
+import os,sys,pathlib,json,time,datetime,subprocess,shutil,ctypes,traceback,hashlib
+from pathlib import Path
+from gate38 import verify38
+D=Path(__file__).resolve().parent
+def require(b,msg):
+ if not b:raise RuntimeError(msg)
+def atomic(p,obj):
+ t=p.with_suffix('.tmp');t.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf8');os.replace(t,p)
+def call(cmd):
+ p=subprocess.run(cmd,stdout=subprocess.PIPE,timeout=1800,check=True)
+ return json.loads(p.stdout.decode('utf-8-sig'))
+def ready(r,base=Path('.')):
+ ok38=verify38(r,base)
+ for name in ('edge31','edge32','edge36'):
+  require(r[name] in ('waiting','running','complete'),str(r))
+ if not ok38 or any(r[n]!='complete' for n in ('edge31','edge32','edge36')):return False
+ require(r['verified']==22400 and r['mismatches']==0 and r['errors']==0 and r['edge36_added']==700 and all(r[k] is True for k in ['validated1024','frozen_unchanged','edge32_outputs_ok','edge36_outputs_ok','edge36_analysis_ok','preflight_ok']),str(r))
+ return True
+def cap(free,commit,disk,cpu):
+ if disk<5 or min(free,commit)<1:return 0
+ return max(0,min(6,int((free-2)/.85),int((commit-1.5)/.85),5 if cpu>98 else 6))
+def resources():
+ k=ctypes.windll.kernel32;v=(ctypes.c_ulonglong*8)();v[0]=64
+ require(k.GlobalMemoryStatusEx(ctypes.byref(v)),'memory')
+ def ticks():
+  a=[ctypes.c_ulonglong() for _ in range(3)]
+  require(k.GetSystemTimes(*map(ctypes.byref,a)),'cpu')
+  return [b.value for b in a]
+ a=ticks();time.sleep(.5);b=ticks()
+ i,h,u=[y-x for x,y in zip(a,b)]
+ return [round(v[2]/2**30,2),round(v[4]/2**30,2),round(shutil.disk_usage('.').free/2**30,2),round(100*(1-i/max(h+u,1)),1)]
+def digest(f):return hashlib.sha256(f.read_bytes()).hexdigest()
+def main(c):
+ import msvcrt
+ root=Path(c['work']).resolve();root.mkdir(exist_ok=True,parents=True)
+ global_lock=Path("output")/"edge37-after38.lock"
+ global_lock.parent.mkdir(exist_ok=True,parents=True)
+ with global_lock.open('a+b') as lock:
+  lock.seek(0)
+  msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+  def report(stage,**kw):
+   atomic(root/'status.json',dict(pid=os.getpid(),stage=stage,at=datetime.datetime.now().astimezone().isoformat(),**kw))
+  def validate(job):
+   r=call(c['verify_block']+[job]);require(r['job']==job and r['count']==10 and r['ok'] is True,job)
+   return r['sha256']
+  try:
+   if (root/'verified.json').exists():return
+   for k in ('probe','prepare','worker','verify_block','analyze','verify_final'):
+    require(isinstance(c[k],list) and c[k] and all(isinstance(v,str) for v in c[k]),k)
+   while True:
+    r=call(c['probe'])
+    if ready(r):break
+    report('waiting',checks=r);time.sleep(60)
+   report('preparing')
+   path=root/'manifest.json'
+   if not path.exists():subprocess.run(c['prepare'],check=True)
+   m=json.loads(path.read_text(encoding='utf-8-sig'));jobs=m['jobs']
+   require(len(set(jobs))==len(jobs) and m['reused']+10*len(jobs)==119000 and m['checks_passed'] is True,'plan')
+   require(ready(call(c['probe'])),'edge38 final checks changed during preparation')
+   h=digest(path);ck=root/'completed.json'
+   data=json.loads(ck.read_text()) if ck.exists() else dict(plan=h,done={})
+   require(h==data['plan'],'manifest changed')
+   done=data['done']
+   for j in done:require(j in jobs and validate(j)==done[j],j)
+   pending=[j for j in jobs if j not in done];active={};start=time.time();offset=len(done);failure=None
+   with (root/'worker.log').open('ab') as log:
+    while pending or active:
+     for j,p in list(active.items()):
+      if p.poll() is None:continue
+      del active[j]
+      try:
+       require(p.returncode==0,j);done[j]=validate(j);atomic(ck,data)
+      except Exception as e:failure=str(e)
+     if failure and not active:raise RuntimeError(failure)
+     metrics=resources();n=cap(*metrics)
+     if pending and len(active)<n and failure is None:
+      j=pending.pop(0)
+      active[j]=subprocess.Popen(c['worker']+[j],stdout=log,stderr=log,creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+     elapsed=time.time()-start
+     eta=round(elapsed*(len(jobs)-len(done))/(len(done)-offset)) if len(done)>offset else None
+     report('running',done=len(done)*10,total=len(jobs)*10,active={j:p.pid for j,p in active.items()},freeGiB=metrics[0],commitFreeGiB=metrics[1],diskGiB=metrics[2],cpu=metrics[3],eta_seconds_rough=eta,error=failure)
+     if active:time.sleep(.3 if pending and len(active)<n else 1)
+     elif pending:time.sleep(15)
+   require(len(done)==len(jobs) and digest(path)==h,'incomplete')
+   report('analyzing');subprocess.run(c['analyze'],check=True)
+   r=call(c['verify_final']);require(r['ok'] is True and r['runs']==119000 and r['images']==21 and r['cells']==28,'final')
+   atomic(root/'verified.json',r);report('complete',runs=119000,verified=True)
+  except Exception:
+   report('failed',error=traceback.format_exc());raise
+if __name__=='__main__':main(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig')))
