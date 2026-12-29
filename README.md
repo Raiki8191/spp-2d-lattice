@@ -2,7 +2,7 @@
 
 **最短経路を使うたびに、その道が消える。遠くを結ぶ辺が少しあると、ネットワークはどう壊れるだろう。**
 
-[最初の10分](docs/00_研究とコードの全体像.md) ・ [コードの地図](docs/01_ファイル一覧と役割.md) ・ [4×4 格子から読む](docs/02_正方格子の生成.md) ・ [小さな実験を動かす](examples/learn.py)
+[本体理解用PDF](study/SPP_Core_Guide.pdf) ・ [最初の10分](docs/00_研究とコードの全体像.md) ・ [コードの地図](docs/01_ファイル一覧と役割.md) ・ [4×4 格子から読む](docs/02_正方格子の生成.md) ・ [小さな実験を動かす](examples/learn.py)
 
 この卒業研究では、周期境界を持つ二次元正方格子から出発し、確率 $q$ で辺を選び、選ばれた辺を別の頂点対に張り替える。格子を使うと、元の頂点数、辺数、次数、距離ごとの頂点数を手で確かめられる。辺の総数を保ったまま長い接続を導入し、幾何構造の影響を調べる。各頂点の次数も一緒に変わることに注意する。
 
@@ -59,10 +59,12 @@ flowchart TD
 | 2 | 辺をどの確率で何に置き換えるか | [張り替え](docs/03_ネットワークの張り替え.md) | [MethodOne](study/code/scripts/method1/MethodOne.java#L9-L24) | 最重要 |
 | 3 | 頂点対から辺の列を得る | [SPP](docs/04_SPPの実行.md) | [Trial](study/code/scripts/dec17/Trial.java#L55-L87) | 最重要 |
 | 4 | 経路の抽選を公平にする | [BFSと復元](docs/04_SPPの実行.md) | [ExactFinder](study/code/scripts/dec17/ExactFinder.java#L65-L158) | 最重要 |
-| 5 | 連結成分を逆順に復元する | [配列を読む](docs/01_ファイル一覧と役割.md) | [UF](study/code/scripts/dec17/Trial.java#L88-L102) | 最重要 |
-| 6 | 最大低下と直前を特定する | [1履歴](docs/00_研究とコードの全体像.md) | [Edge](study/code/scripts/edge25/Edge.java#L29-L44) | 最重要 |
+| 5 | 連結成分を逆順に復元する | [逆順Union-Find](docs/05_連結成分と観測量.md) | [UF](study/code/scripts/dec17/Trial.java#L88-L102) | 最重要 |
+| 6 | 最大低下と直前を特定する | [観測量](docs/05_連結成分と観測量.md) | [Edge](study/code/scripts/edge25/Edge.java#L29-L44) | 最重要 |
 | 7 | 距離と有効次元を求める | [距離測定の入口](docs/01_ファイル一覧と役割.md) | [Distance38](study/code/output/edge38/20261229-0226/Distance38.java#L12-L90) | 高 |
 | 8 | サイズとともに変わる量を比較する | [解析の入口](docs/01_ファイル一覧と役割.md) | [edge32](study/code/output/edge32-scaling/20261228-165418/code/train.py) | 高 |
+
+処理の速さと測定精度については [高速化と計算量](docs/10_高速化と計算量.md) を読む。
 
 ## 別のPCで試す
 
